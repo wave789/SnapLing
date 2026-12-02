@@ -1,6 +1,8 @@
 #include "ToolIcons.h"
 #include <QApplication>
+#include <QIconEngine>
 #include <QPainter>
+#include <optional>
 #include <QPainterPath>
 #include <QToolBar>
 #include <QToolButton>
@@ -82,9 +84,9 @@ static void drawIcon(QPainter &p, ToolIcon icon) {
         p.drawPolyline(QPolygonF{{9, 4}, {5, 9}, {11, 12}}); break;
     }
     case ToolIcon::Rotate:
-        p.drawRoundedRect(QRectF(5, 5, 14, 14), 2, 2);
-        p.drawArc(QRectF(2, 2, 20, 20), 38 * 16, 280 * 16);
-        p.drawPolyline(QPolygonF{{18, 2}, {22, 5}, {19, 9}});
+        // 顺时针开口圆弧的切线与箭头方向一致。
+        p.drawArc(QRectF(4, 4, 16, 16), -40 * 16, -287 * 16);
+        p.drawPolyline(QPolygonF{{14.2, 8.0}, {19.1, 8.0}, {19.1, 3.1}});
         break;
     case ToolIcon::View:
         p.drawRoundedRect(QRectF(3, 5, 18, 14), 2, 2); line(12, 5, 12, 19);
@@ -94,42 +96,56 @@ static void drawIcon(QPainter &p, ToolIcon icon) {
     case ToolIcon::Cancel: line(6, 6, 18, 18); line(18, 6, 6, 18); break;
     }
 }
+// 按当前按钮的实际尺寸绘制，选区首次显示时无需预生成所有尺寸和状态。
+class ToolIconEngine final : public QIconEngine {
+  public:
+    ToolIconEngine(ToolIcon icon, std::optional<bool> dark) : icon(icon), fixedDark(dark) {}
+    QIconEngine *clone() const override { return new ToolIconEngine(icon, fixedDark); }
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override {
+        if (size.isEmpty())
+            return {};
+        QPixmap result(size);
+        // 图标只绘制笔画。工具按钮请求位图时，笔画外的像素必须透明。
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        paint(&painter, result.rect(), mode, state);
+        painter.end();
+        return result;
+    }
+    void paint(QPainter *p, const QRect &rect, QIcon::Mode mode, QIcon::State state) override {
+        const auto palette = QApplication::palette();
+        const bool dark = fixedDark.value_or(palette.window().color().lightness() < 128);
+        QColor color = dark ? QColor("#bec5cf") : QColor("#4b5563");
+        if (mode == QIcon::Active)
+            color = dark ? QColor("#f3f6fa") : QColor("#111827");
+        if (state == QIcon::On || icon == ToolIcon::Confirm)
+            color = dark ? QColor("#0bd18b") : QColor("#047857");
+        if (state == QIcon::On && icon == ToolIcon::Translate && dark)
+            color = Qt::white;
+        if (icon == ToolIcon::Cancel)
+            color = dark ? QColor("#ff6675") : QColor("#dc2626");
+        if (mode == QIcon::Disabled)
+            color = dark ? QColor("#707986") : QColor("#929aa5");
+        p->save();
+        const auto side = qMin(rect.width(), rect.height());
+        p->translate(rect.x() + (rect.width() - side) / 2., rect.y() + (rect.height() - side) / 2.);
+        p->scale(side / 24., side / 24.);
+        p->setRenderHint(QPainter::Antialiasing);
+        p->setPen(QPen(color, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p->setBrush(Qt::NoBrush);
+        drawIcon(*p, icon);
+        p->restore();
+    }
+
+  private:
+    ToolIcon icon;
+    std::optional<bool> fixedDark;
+};
 QIcon toolIcon(ToolIcon icon) {
-    return toolIcon(icon, QApplication::palette().color(QPalette::Window).lightness() < 128);
+    return QIcon(new ToolIconEngine(icon, std::nullopt));
 }
 QIcon toolIcon(ToolIcon icon, bool dark) {
-    static QHash<int, QIcon> cache;
-    const int key = (int(icon) << 1) | int(dark);
-    const auto found = cache.constFind(key);
-    if (found != cache.cend())
-        return found.value();
-    QIcon result;
-    for (const auto size : {16, 20, 24, 32, 40, 48, 64})
-        for (const auto mode : {QIcon::Normal, QIcon::Active, QIcon::Disabled})
-            for (const auto state : {QIcon::Off, QIcon::On}) {
-                QPixmap pixels(size, size);
-                pixels.fill(Qt::transparent);
-                QPainter painter(&pixels);
-                painter.setRenderHint(QPainter::Antialiasing);
-                painter.scale(size / 24., size / 24.);
-                QColor color = dark
-                                   ? (mode == QIcon::Disabled ? QColor("#5d646e") : QColor("#bec5cf"))
-                                   : (mode == QIcon::Disabled ? QColor("#9ca3af") : QColor("#4b5563"));
-                if (mode == QIcon::Active)
-                    color = dark ? QColor("#f3f6fa") : QColor("#111827");
-                if (state == QIcon::On || icon == ToolIcon::Confirm)
-                    color = dark ? QColor("#0bd18b") : QColor("#059669");
-                if (state == QIcon::On && icon == ToolIcon::Translate) color = Qt::white;
-                if (icon == ToolIcon::Cancel)
-                    color = dark ? QColor("#ff6675") : QColor("#dc2626");
-                painter.setPen(QPen(color, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                painter.setBrush(Qt::NoBrush);
-                drawIcon(painter, icon);
-                painter.end();
-                result.addPixmap(pixels, mode, state);
-            }
-    cache.insert(key, result);
-    return result;
+    return QIcon(new ToolIconEngine(icon, dark));
 }
 void configureIconToolbar(QToolBar *toolbar, bool dark) {
     toolbar->setMovable(false);

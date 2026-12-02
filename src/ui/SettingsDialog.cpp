@@ -127,7 +127,14 @@ void addGnomeScreenshotAcceleration(QFormLayout *form) {
 } // namespace
 #endif
 
-SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *parent) : QDialog(parent) {
+/**
+ * @brief 构建设置界面，在用户保存时写回配置。
+ * @param s 当前应用设置，用于载入已保存值并持久化更改。
+ * @param runtime 应用当前的翻译配置，保存后供后续翻译请求使用。
+ * @param parent 对话框的父窗口，可以为空。
+ */
+SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *parent)
+    : QDialog(parent) {
     setWindowTitle("SnapLing 设置");
     resize(660, 560);
     auto *layout = new QVBoxLayout(this);
@@ -174,8 +181,9 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     auto *background = new QCheckBox("关闭主窗口后继续运行");
     background->setChecked(s.value("general/background", true).toBool());
     general->addRow(background);
-    auto *autoCopy = new QCheckBox("截图后自动复制图片");
-    autoCopy->setChecked(s.value("general/autoCopy", false).toBool());
+    auto *autoCopy = new QCheckBox("选区确定或调整后自动复制图片");
+    // 缺省启用选区复制，已保存的关闭设置继续生效。
+    autoCopy->setChecked(s.value("general/autoCopy", true).toBool());
     general->addRow(autoCopy);
     auto *closeCopy = new QCheckBox("复制后关闭编辑器");
     closeCopy->setChecked(s.value("general/closeAfterCopy", false).toBool());
@@ -256,12 +264,13 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     appId->setObjectName("baiduAppId");
     appId->setPlaceholderText("百度翻译控制台中的 AppID");
     secret->setEchoMode(QLineEdit::Password);
-    secret->setPlaceholderText("保存到系统密钥环；留空可使用已保存密钥或环境变量");
+    secret->setPlaceholderText("留空可使用环境变量");
     if (runtime.backend == TranslationBackend::BaiduGeneral && secret->text().isEmpty())
-        secret->setText(SecretStore::loadBaiduTranslationSecret(runtime.appId));
-    connect(appId, &QLineEdit::textEdited, this, [=] {
-        if (!secret->isModified())
-            secret->setText(SecretStore::loadBaiduTranslationSecret(appId->text()));
+        secret->setText(s.baiduSecret(runtime.appId));
+    connect(appId, &QLineEdit::textEdited, secret, [secret] { secret->clear(); });
+    connect(appId, &QLineEdit::editingFinished, secret, [&s, appId, secret] {
+        if (secret->text().isEmpty())
+            secret->setText(s.baiduSecret(appId->text()));
     });
     ai->addRow("名称", name);
     ai->addRow("Base URL", url);
@@ -294,6 +303,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     auto applyBackendVisibility = [=] {
         const bool baidu =
             TranslationBackend(preset->currentData().toInt()) == TranslationBackend::BaiduGeneral;
+        secret->setPlaceholderText(baidu ? "留空可使用此 AppID 已保存的密钥或环境变量" : "本次运行有效，留空使用环境变量");
         ai->setRowVisible(url, !baidu);
         ai->setRowVisible(model, !baidu);
         ai->setRowVisible(tokens, !baidu);
@@ -303,7 +313,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
         ai->setRowVisible(appId, baidu);
         ai->setRowVisible(env, !baidu);
     };
-    connect(preset, qOverload<int>(&QComboBox::activated), this, [=](int index) {
+    connect(preset, qOverload<int>(&QComboBox::activated), this, [=, &s](int index) {
         const bool baidu =
             TranslationBackend(preset->itemData(index).toInt()) == TranslationBackend::BaiduGeneral;
         if (baidu) {
@@ -314,7 +324,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
                 env->setText("BAIDU_TRANSLATE_SECRET_KEY");
             if (language->text().trimmed().isEmpty())
                 language->setText("简体中文");
-            secret->setText(SecretStore::loadBaiduTranslationSecret(appId->text()));
+            secret->setText(s.baiduSecret(appId->text()));
         } else if (index == 0) {
             secret->clear();
             name->setText("本地 Ollama");
@@ -366,7 +376,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     };
     refreshProfiles();
     ai->insertRow(0, "已保存供应商", profilesBox);
-    connect(profilesBox, qOverload<int>(&QComboBox::activated), this, [=](int i) {
+    connect(profilesBox, qOverload<int>(&QComboBox::activated), this, [=, &s](int i) {
         if (i < 0 || i >= profiles->size())
             return;
         auto o = profiles->at(i).toObject();
@@ -398,8 +408,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
         applyBackendVisibility();
         secret->clear();
         if (backend == TranslationBackend::BaiduGeneral) {
-            secret->setText(SecretStore::loadBaiduTranslationSecret(o["appId"].toString()));
-            secret->setPlaceholderText("留空则不修改已保存密钥");
+            secret->setText(s.baiduSecret(o["appId"].toString()));
         }
     });
     auto *profileButtons = new QWidget;
@@ -410,17 +419,27 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     profileRow->addWidget(remember);
     profileRow->addWidget(forget);
     ai->addRow(profileButtons);
+    auto saveCredential = [this](const ProviderConfig &candidate) {
+        if (candidate.backend != TranslationBackend::BaiduGeneral)
+            return true;
+        if (candidate.appId.isEmpty()) {
+            QMessageBox::warning(this, "百度翻译", "请先填写与密钥对应的百度 AppID。");
+            return false;
+        }
+        if (candidate.sessionKey.isEmpty())
+            return true;
+        QString error;
+        if (SecretStore::store(SecretStore::baiduTranslationCredential(candidate.appId), candidate.sessionKey, &error))
+            return true;
+        QMessageBox::warning(this, "密钥未保存", error);
+        return false;
+    };
     connect(remember, &QPushButton::clicked, this, [=, this] {
         auto p = config();
         if (p.name.isEmpty())
             return;
-        if (p.backend == TranslationBackend::BaiduGeneral && !p.sessionKey.isEmpty()) {
-            QString error;
-            if (!SecretStore::store(SecretStore::baiduTranslationCredential(p.appId), p.sessionKey, &error)) {
-                QMessageBox::warning(this, "密钥未保存", error);
-                return;
-            }
-        }
+        if (!saveCredential(p))
+            return;
         QJsonObject o{{"backend", translationBackendId(p.backend)},
                       {"preset", preset->currentIndex()},
                       {"name", p.name},
@@ -456,8 +475,8 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     ai->addRow(test);
     auto *openAiProvider = new OpenAiTranslationProvider(this);
     auto *baiduProvider = new BaiduTranslationProvider(this);
-    connect(test, &QPushButton::clicked, this, [this, openAiProvider, baiduProvider, config] {
-        const auto candidate = config();
+    connect(test, &QPushButton::clicked, this, [this, openAiProvider, baiduProvider, config, &s] {
+        auto candidate = config();
         if (candidate.backend == TranslationBackend::BaiduGeneral) {
             if (candidate.appId.isEmpty()) {
                 QMessageBox::warning(this, "百度翻译",
@@ -466,8 +485,9 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
             }
             const auto environmentSecret =
                 qEnvironmentVariable(candidate.keyEnv.toUtf8().constData());
-            if (candidate.sessionKey.isEmpty() && environmentSecret.isEmpty() &&
-                SecretStore::loadBaiduTranslationSecret(candidate.appId).isEmpty()) {
+            if (candidate.sessionKey.isEmpty())
+                candidate.sessionKey = s.baiduSecret(candidate.appId);
+            if (candidate.sessionKey.isEmpty() && environmentSecret.isEmpty()) {
                 QMessageBox::warning(this, "百度翻译",
                                      "百度密钥为空，请填写“密钥”，或设置环境变量 "
                                      "BAIDU_TRANSLATE_SECRET_KEY。");
@@ -517,7 +537,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, this,
-            [&s, &runtime, this, config, extraKeys, profiles, startup, theme, captureMethod, background,
+            [&s, &runtime, this, config, saveCredential, extraKeys, profiles, startup, theme, captureMethod, background,
              autoCopy, closeCopy, saveDir, format, quality, jpgBg, history, key, cache, days, limit] {
                 if (key->keySequence().count() != 1) {
                     QMessageBox::warning(this, "快捷键无效", "请输入单组快捷键");
@@ -528,14 +548,8 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
                     return;
                 }
                 const auto candidate = config();
-                if (candidate.backend == TranslationBackend::BaiduGeneral && !candidate.sessionKey.isEmpty()) {
-                    QString error;
-                    if (!SecretStore::store(SecretStore::baiduTranslationCredential(candidate.appId),
-                                            candidate.sessionKey, &error)) {
-                        QMessageBox::warning(this, "密钥未保存", error);
-                        return;
-                    }
-                }
+                if (!saveCredential(candidate))
+                    return;
                 if (startup->isChecked() != s.value("general/startup", false).toBool()) {
                     QString error;
                     if (!Autostart::setEnabled(startup->isChecked(), error)) {

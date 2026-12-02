@@ -31,7 +31,8 @@ struct Annotation {
     qreal width = 3, opacity = 1;
     QString text;
     QFont font;
-    QRectF bounds() const;
+    QRectF bounds(QSize imageSize = {}) const;
+    bool hit(QPointF point, QSize imageSize, qreal tolerance, bool includeInterior) const;
 };
 struct DocumentState {
     QVector<Annotation> annotations;
@@ -62,7 +63,7 @@ class Document final : public QObject {
     bool canRedo() const {
         return !future.isEmpty();
     }
-    QImage render() const;
+    QImage render(int omitAnnotation = -1) const;
     QTransform imageTransform() const;
     bool saveProject(QString path, QString &error) const;
     bool loadProject(QString path, QString &error);

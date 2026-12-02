@@ -9,11 +9,31 @@
 #include <QWheelEvent>
 #include <QTextEdit>
 namespace SnapLing {
+namespace {
+// 矩形类标注提供四个角点，直线和箭头沿原方向提供两个端点。
+QPolygonF handles(const Annotation &a) {
+    if (a.points.size() < 2)
+        return {};
+    if (a.tool == Tool::Line || a.tool == Tool::Arrow)
+        return {a.points.first(), a.points.last()};
+    if (a.tool == Tool::Rectangle || a.tool == Tool::Ellipse || a.tool == Tool::Mosaic || a.tool == Tool::Blur) {
+        const auto r = a.points.boundingRect();
+        return {r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft()};
+    }
+    return {};
+}
+}
 Canvas::Canvas(Document *d, QWidget *p) : QWidget(p), document(d) {
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
     setMinimumSize(320, 240);
-    penFont.setPixelSize(24);
+    for (Tool tool : {Tool::Select, Tool::Rectangle, Tool::Ellipse, Tool::Line, Tool::Arrow, Tool::Pen,
+                      Tool::Highlighter, Tool::Text, Tool::Number, Tool::Mosaic, Tool::Blur, Tool::Crop,
+                      Tool::Ocr, Tool::Picker}) {
+        auto &style = defaults[tool];
+        style.tool = tool;
+        style.font.setPixelSize(24);
+    }
     connect(d, &Document::changed, this, &Canvas::rebuild);
     rebuild();
 }
@@ -28,16 +48,21 @@ void Canvas::setOverlayMode(bool enabled) {
 }
 void Canvas::rebuild() {
     cached = document->render();
+    if (editingObject)
+        dragging = editingObject = false;
+    previewingObject = false;
     textLayout.setLines(document->state().ocr);
     if (selected >= document->state().annotations.size())
         selected = -1;
+    emit styleChanged();
+    emit zoomChanged(zoomPercent());
     updateGeometry();
     update();
 }
 QSize Canvas::sizeHint() const {
     return cached.isNull() ? QSize(900, 550)
                            : cached.size()
-                                 .scaled(QSize(qRound(1100 * zoom), qRound(700 * zoom)), Qt::KeepAspectRatio)
+                                 .scaled(QSize(1100, 700), Qt::KeepAspectRatio)
                                  .expandedTo(QSize(400, 300));
 }
 QTransform Canvas::sourceToWidget() const {
@@ -57,8 +82,11 @@ void Canvas::setTool(Tool t) {
     finishTextEdit(true);
     activeTool = t;
     selected = -1;
-    dragging = false;
+    if (previewingObject)
+        cached = document->render();
+    editingObject = previewingObject = dragging = false;
     selecting = false;
+    emit styleChanged();
     if (t != Tool::Ocr) {
         textStart = {};
         textEnd = {};
@@ -67,26 +95,94 @@ void Canvas::setTool(Tool t) {
     update();
     emit toolChanged(t);
 }
-void Canvas::updateSelected(std::function<void(Annotation &)> fn) {
-    if (selected < 0 || selected >= document->state().annotations.size())
-        return;
-    document->change([&](auto &s) { fn(s.annotations[selected]); });
+const Annotation &Canvas::currentStyle() const {
+    if (selected >= 0 && selected < document->state().annotations.size())
+        return document->state().annotations[selected];
+    return defaults.constFind(activeTool).value();
+}
+void Canvas::selectAnnotation(int index) {
+    selected = index;
+    emit styleChanged();
+    update();
+}
+void Canvas::changeStyle(std::function<void(Annotation &)> edit) {
+    if (selected >= 0 && selected < document->state().annotations.size())
+        document->change([&](auto &state) { edit(state.annotations[selected]); });
+    else {
+        edit(defaults[activeTool]);
+        emit styleChanged();
+    }
 }
 void Canvas::setColor(QColor c) {
-    penColor = c;
-    updateSelected([&](auto &a) { a.color = c; });
+    changeStyle([c](auto &a) { a.color = c; });
 }
 void Canvas::setWidth(qreal w) {
-    penWidth = w;
-    updateSelected([&](auto &a) { a.width = w; });
+    changeStyle([w](auto &a) { a.width = w; });
 }
 void Canvas::setFont(QFont f) {
-    penFont = f;
-    updateSelected([&](auto &a) { a.font = f; });
+    changeStyle([f](auto &a) { a.font = f; });
 }
 void Canvas::setOpacity(qreal o) {
-    penOpacity = o;
-    updateSelected([&](auto &a) { a.opacity = o; });
+    changeStyle([o](auto &a) { a.opacity = o; });
+}
+qreal Canvas::viewScale() const {
+    const auto t = sourceToWidget();
+    return qMax(.001, QLineF(t.map(QPointF()), t.map(QPointF(1, 0))).length());
+}
+int Canvas::zoomPercent() const {
+    return qMax(1, qRound(100 * viewScale() * devicePixelRatioF()));
+}
+bool Canvas::event(QEvent *e) {
+    const auto handled = QWidget::event(e);
+    if (e->type() == QEvent::ScreenChangeInternal)
+        emit zoomChanged(zoomPercent());
+    return handled;
+}
+void Canvas::resizeEvent(QResizeEvent *e) {
+    QWidget::resizeEvent(e);
+    emit zoomChanged(zoomPercent());
+}
+int Canvas::annotationAt(QPointF point) const {
+    const auto &annotations = document->state().annotations;
+    const auto tolerance = 4 / viewScale();
+    for (int i = annotations.size() - 1; i >= 0; --i) {
+        const auto &a = annotations[i];
+        const bool interior = activeTool == Tool::Select || (!overlayMode && activeTool == a.tool);
+        if (a.hit(point, document->original().size(), tolerance, interior))
+            return i;
+    }
+    return -1;
+}
+int Canvas::handleAt(QPointF point) const {
+    if (selected < 0 || selected >= document->state().annotations.size())
+        return -1;
+    const auto corners = handles(document->state().annotations[selected]);
+    const auto tolerance = 7 / viewScale();
+    for (int i = 0; i < corners.size(); ++i)
+        if (QLineF(corners[i], point).length() <= tolerance)
+            return i;
+    return -1;
+}
+void Canvas::updateObjectDrag(QPointF point) {
+    if (selected < 0 || selected >= document->state().annotations.size())
+        return;
+    const auto &original = document->state().annotations[selected];
+    pending = original;
+    const auto offset = point - anchor;
+    if (!previewingObject && QLineF(point, anchor).length() * viewScale() < QApplication::startDragDistance())
+        return;
+    if (!previewingObject) {
+        cached = document->render(selected);
+        previewingObject = true;
+    }
+    if (handle < 0)
+        pending.points.translate(offset);
+    else if (original.tool == Tool::Line || original.tool == Tool::Arrow)
+        pending.points[handle == 0 ? 0 : pending.points.size() - 1] += offset;
+    else {
+        const auto corners = handles(original);
+        pending.points = {corners[(handle + 2) % 4], corners[handle] + offset};
+    }
 }
 QVector<OcrLine> Canvas::selectedLines() const {
     QVector<OcrLine> out;
@@ -145,16 +241,19 @@ void Canvas::paintEvent(QPaintEvent *) {
             p.drawRect(r);
     }
     if (selected >= 0 && selected < document->state().annotations.size()) {
-        auto a = document->state().annotations[selected];
-        p.setPen(QPen(QColor("#60a5fa"), 1, Qt::DashLine));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(a.bounds().translated(delta));
-        if (dragging) {
-            a.points.translate(delta);
+        const auto &a = previewingObject ? pending : document->state().annotations[selected];
+        if (previewingObject)
             Document::paintAnnotation(p, document->original(), a);
-        }
+        p.setPen(QPen(QColor("#3685cc"), 0, Qt::DashLine));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(a.bounds(document->original().size()));
+        p.setBrush(Qt::white);
+        p.setPen(QPen(QColor("#3685cc"), 0));
+        const auto radius = 3.5 / viewScale();
+        for (const auto &corner : handles(a))
+            p.drawRect(QRectF(corner - QPointF(radius, radius), QSizeF(2 * radius, 2 * radius)));
     }
-    if (dragging && activeTool != Tool::Select && activeTool != Tool::Ocr) {
+    if (dragging && !editingObject && activeTool != Tool::Select && activeTool != Tool::Ocr) {
         if (activeTool == Tool::Crop) {
             p.setPen(QPen(Qt::cyan, 1, Qt::DashLine));
             p.drawRect(pending.points.boundingRect());
@@ -167,9 +266,10 @@ void Canvas::mousePressEvent(QMouseEvent *e) {
         return;
     setFocus();
     anchor = sourcePoint(e->position());
-    delta = {};
-    if (!document->original().rect().contains(anchor.toPoint()))
+    if (!document->state().crop.contains(anchor.toPoint())) {
+        selectAnnotation(-1);
         return;
+    }
     if (activeTool == Tool::Picker) {
         auto color = document->original().pixelColor(anchor.toPoint());
         QApplication::clipboard()->setText(color.name().toUpper());
@@ -187,25 +287,21 @@ void Canvas::mousePressEvent(QMouseEvent *e) {
         update();
         return;
     }
-    if (activeTool == Tool::Select) {
-        selected = -1;
-        const auto &annotations = document->state().annotations;
-        for (int i = annotations.size() - 1; i >= 0; --i)
-            if (annotations[i].bounds().contains(anchor)) {
-                selected = i;
-                break;
-            }
-        dragging = selected >= 0;
-        update();
+    // 快速编辑保留连续绘制。高级编辑中点回笔迹即可调整，Alt 可叠画新标注。
+    const bool pick = activeTool == Tool::Select ||
+                      (!overlayMode && activeTool != Tool::Crop && !(e->modifiers() & Qt::AltModifier));
+    handle = pick ? handleAt(anchor) : -1;
+    const auto hit = handle >= 0 ? selected : (pick ? annotationAt(anchor) : -1);
+    selectAnnotation(hit);
+    if (hit >= 0) {
+        editingObject = dragging = true;
+        pending = document->state().annotations[hit];
         return;
     }
-    pending = {};
-    pending.tool = activeTool;
-    pending.color = penColor;
-    pending.width = penWidth;
-    pending.opacity = penOpacity;
-    pending.font = penFont;
-    pending.points << anchor;
+    if (activeTool == Tool::Select)
+        return;
+    pending = currentStyle();
+    pending.points = {anchor};
     if (activeTool == Tool::Text) {
         beginTextEdit(pending);
         return;
@@ -233,33 +329,53 @@ void Canvas::mouseMoveEvent(QMouseEvent *e) {
     if (!dragging) {
         if (activeTool == Tool::Ocr)
             setCursor(textLayout.hit(point).valid() ? Qt::IBeamCursor : Qt::ArrowCursor);
+        else if (!overlayMode && activeTool != Tool::Crop && activeTool != Tool::Picker) {
+            if (handleAt(point) >= 0)
+                setCursor(Qt::CrossCursor);
+            else if (!(e->modifiers() & Qt::AltModifier) && annotationAt(point) >= 0)
+                setCursor(Qt::SizeAllCursor);
+            else
+                setCursor(activeTool == Tool::Select ? Qt::ArrowCursor : Qt::CrossCursor);
+        }
         return;
     }
-    if (activeTool == Tool::Select)
-        delta = point - anchor;
+    if (editingObject)
+        updateObjectDrag(point);
     else if (activeTool == Tool::Pen || activeTool == Tool::Highlighter)
         pending.points << point;
     else
         pending.points.last() = point;
     update();
 }
-void Canvas::mouseReleaseEvent(QMouseEvent *) {
+void Canvas::mouseReleaseEvent(QMouseEvent *e) {
+    if (e->button() != Qt::LeftButton)
+        return;
     selecting = false;
     if (!dragging)
         return;
     dragging = false;
-    if (activeTool == Tool::Select) {
-        auto move = delta;
-        delta = {};
-        if (!move.isNull() && selected >= 0)
-            document->change([&](auto &s) { s.annotations[selected].points.translate(move); });
+    if (editingObject) {
+        updateObjectDrag(sourcePoint(e->position()));
+        editingObject = false;
+        if (previewingObject && selected >= 0) {
+            const auto points = pending.points;
+            document->change([&](auto &s) { s.annotations[selected].points = points; });
+        }
     } else if (activeTool == Tool::Crop) {
+        pending.points.last() = sourcePoint(e->position());
         auto crop = pending.points.boundingRect().toAlignedRect().intersected(document->original().rect());
         if (crop.width() > 1 && crop.height() > 1)
             document->change([crop](auto &s) { s.crop = crop; });
     } else if (pending.points.size() > 1) {
-        auto a = pending;
-        document->change([a](auto &s) { s.annotations << a; });
+        const auto end = sourcePoint(e->position());
+        if (activeTool == Tool::Pen || activeTool == Tool::Highlighter)
+            pending.points << end;
+        else
+            pending.points.last() = end;
+        if (pending.points.boundingRect().size() != QSizeF(0, 0)) {
+            auto a = pending;
+            document->change([a](auto &s) { s.annotations << a; });
+        }
     }
     update();
 }
@@ -286,6 +402,7 @@ void Canvas::mouseDoubleClickEvent(QMouseEvent *e) {
         textEnd = {hit.line, b};
         update();
     } else if (selected >= 0 && document->state().annotations[selected].tool == Tool::Text) {
+        editingObject = dragging = false;
         beginTextEdit(document->state().annotations[selected], selected);
     }
 }
@@ -324,7 +441,10 @@ void Canvas::wheelEvent(QWheelEvent *e) {
         e->ignore();
         return;
     }
+    if (e->angleDelta().y() == 0)
+        return;
     zoom = qBound(.2, zoom * (e->angleDelta().y() > 0 ? 1.15 : 1 / 1.15), 5.);
+    emit zoomChanged(zoomPercent());
     update();
 }
 void Canvas::beginTextEdit(Annotation annotation, int index) {
@@ -364,15 +484,20 @@ void Canvas::finishTextEdit(bool commit) {
     textDraft.text = editor->toPlainText();
     editor->hide();
     editor->deleteLater();
-    if (commit && !textDraft.text.isEmpty()) {
-        const auto annotation = textDraft;
-        const int index = textIndex;
-        document->change([annotation, index](auto &state) {
-            if (index >= 0 && index < state.annotations.size())
-                state.annotations[index] = annotation;
-            else
-                state.annotations << annotation;
-        });
+    if (!commit)
+        return;
+    const int index = textIndex;
+    const auto &annotations = document->state().annotations;
+    if (index >= 0 && index < annotations.size()) {
+        if (annotations[index].text == textDraft.text)
+            return;
+        if (textDraft.text.isEmpty()) {
+            selectAnnotation(-1);
+            document->change([index](auto &state) { state.annotations.removeAt(index); });
+        } else
+            document->change([&](auto &state) { state.annotations[index].text = textDraft.text; });
+    } else if (index < 0 && !textDraft.text.isEmpty()) {
+        document->change([this](auto &state) { state.annotations << textDraft; });
     }
 }
 bool Canvas::eventFilter(QObject *object, QEvent *event) {

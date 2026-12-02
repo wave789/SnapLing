@@ -3,6 +3,7 @@
 #include "ocr/TextLayout.h"
 #include <QWidget>
 #include <QPointer>
+#include <QHash>
 class QTextEdit;
 namespace SnapLing {
 class Canvas final : public QWidget {
@@ -26,18 +27,22 @@ class Canvas final : public QWidget {
     }
     void selectAllText();
     QVector<OcrLine> selectedLines() const;
-    QColor color() const {
-        return penColor;
-    }
+    const Annotation &currentStyle() const;
+    QColor color() const { return currentStyle().color; }
+    int zoomPercent() const;
     QSize sizeHint() const override;
     QTransform sourceToWidget() const;
   signals:
+    void styleChanged();
+    void zoomChanged(int percent);
     void copyRequested();
     void status(QString message);
     void confirmRequested();
     void toolChanged(SnapLing::Tool tool);
 
   protected:
+    bool event(QEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
@@ -50,19 +55,25 @@ class Canvas final : public QWidget {
   private:
     QPointF sourcePoint(QPointF p) const;
     void rebuild();
-    void updateSelected(std::function<void(Annotation &)> fn);
+    void changeStyle(std::function<void(Annotation &)> edit);
+    int annotationAt(QPointF point) const;
+    int handleAt(QPointF point) const;
+    qreal viewScale() const;
+    void updateObjectDrag(QPointF point);
+    void selectAnnotation(int index);
     void beginTextEdit(Annotation annotation, int index = -1);
     Document *document;
     QImage cached;
     TextLayout textLayout;
     Tool activeTool = Tool::Select;
-    QColor penColor = QColor("#ef4444");
-    qreal penWidth = 3, penOpacity = 1, zoom = 1;
-    QFont penFont;
+    QHash<Tool, Annotation> defaults;
+    qreal zoom = 1;
+    bool editingObject = false, previewingObject = false;
+    int handle = -1;
     Annotation pending;
     bool dragging = false, selecting = false;
     int selected = -1;
-    QPointF anchor, delta;
+    QPointF anchor;
     TextPosition textStart, textEnd;
     bool overlayMode = false;
     QPointer<QTextEdit> textEditor;

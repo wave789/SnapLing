@@ -122,10 +122,12 @@ void SelectionOverlay::present(QString token, bool activate) {
     const auto previous = qgetenv("XDG_ACTIVATION_TOKEN");
     if (!token.isEmpty())
         qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
-    if (QGuiApplication::platformName().contains("wayland"))
-        showFullScreen();
-    else
-        show();
+    if (!isVisible()) {
+        if (QGuiApplication::platformName().contains("wayland"))
+            showFullScreen();
+        else
+            show();
+    }
     if (activate) {
         if (QGuiApplication::platformName().contains("wayland")) {
             if (windowHandle())
@@ -361,6 +363,11 @@ void SelectionOverlay::paintEvent(QPaintEvent *) {
         QTimer::singleShot(0, this, &SelectionOverlay::compositorFrameReady);
     }
 }
+/**
+ * @brief 根据按下位置开始新框选或调整已有选区。
+ * @param e Qt 提供的鼠标按下事件，坐标相对于覆盖层。
+ * @details 框内和手柄处以原选区作为拖动基准。
+ */
 void SelectionOverlay::mousePressEvent(QMouseEvent *e) {
     if (e->button() == Qt::RightButton) {
         close();
@@ -373,8 +380,7 @@ void SelectionOverlay::mousePressEvent(QMouseEvent *e) {
     cursor = e->position();
     pressPosition = e->position();
     anchor = imagePoint(e->position());
-    adjustingSelection = selectionReady;
-    if (adjustingSelection) {
+    if (selectionReady) {
         resizeHandle = handleAt(e->position());
         startRect = selected;
         moving = resizeHandle == ResizeHandle::Move;
@@ -386,7 +392,6 @@ void SelectionOverlay::mousePressEvent(QMouseEvent *e) {
         }
         // Clicking outside an established selection starts a new box.
         selectionReady = false;
-        adjustingSelection = false;
         hoverSelection = false;
         selected = {};
     }
@@ -413,6 +418,11 @@ void SelectionOverlay::mousePressEvent(QMouseEvent *e) {
         selected = QRectF(anchor, anchor);
     update();
 }
+/**
+ * @brief 更新悬停或拖动预览，选区由释放事件提交。
+ * @param e Qt 提供的鼠标移动事件，坐标相对于覆盖层。
+ * @details 调整期间限制重绘范围，避免刷新整屏。
+ */
 void SelectionOverlay::mouseMoveEvent(QMouseEvent *e) {
     if (currentPhase != Phase::Selecting)
         return;
@@ -424,9 +434,8 @@ void SelectionOverlay::mouseMoveEvent(QMouseEvent *e) {
     if (dragging) {
         const auto before = selectionGeometry();
         updateDrag(point, e->modifiers());
-        if (selectionReady || adjustingSelection)
+        if (selectionReady) {
             updateCursor(resizeHandle);
-        if (selectionReady || adjustingSelection) {
             const int padding = 16;
             QRect dirty = before.adjusted(-padding, -padding, padding, padding)
                               .united(selectionGeometry().adjusted(-padding, -padding, padding, padding));
@@ -518,6 +527,11 @@ void SelectionOverlay::updateDrag(QPointF point, Qt::KeyboardModifiers modifiers
     if (toolbar)
         positionEditor();
 }
+/**
+ * @brief 在左键释放时提交选区，确保裁剪使用最终鼠标位置。
+ * @param event Qt 提供的鼠标释放事件，坐标相对于覆盖层。
+ * @details 松手时补算坐标，防止遗漏最后一次移动。
+ */
 void SelectionOverlay::mouseReleaseEvent(QMouseEvent *event) {
     if (currentPhase != Phase::Selecting || event->button() != Qt::LeftButton)
         return;
@@ -527,32 +541,28 @@ void SelectionOverlay::mouseReleaseEvent(QMouseEvent *event) {
         selected = startRect;
     else if (dragging)
         updateDrag(imagePoint(event->position()), event->modifiers());
-    const bool wasAdjusting = adjustingSelection;
     hoverSelection = false;
     dragging = false;
     moving = false;
     resizing = false;
     selected = selected.intersected(frame.image.rect());
     resizeHandle = ResizeHandle::None;
-    if (mode == CaptureMode::Freehand) {
+    if (mode == CaptureMode::Freehand)
         beginQuickEditing();
-    } else if (mode != CaptureMode::Polygon) {
-        if (wasAdjusting) {
-            selectionReady = !selected.isEmpty();
-            if (selectionReady)
-                prepareQuickEditor();
-        } else {
-            finishSelection();
-        }
-        if (selectionReady)
-            updateCursor(handleAt(event->position()));
-    }
+    else if (mode != CaptureMode::Polygon)
+        finishSelection();
     update();
 }
 void SelectionOverlay::mouseDoubleClickEvent(QMouseEvent *) {
     if (currentPhase == Phase::Selecting && mode == CaptureMode::Polygon)
         beginQuickEditing();
 }
+/**
+ * @brief 处理覆盖层快捷键，并提交已确认选区的键盘微调。
+ * @param e Qt 提供的按键事件。
+ * @details 方向键移动选区，配合 Shift 调整右下角。
+ * 鼠标拖动仍由释放事件提交，避免复制预览。
+ */
 void SelectionOverlay::keyPressEvent(QKeyEvent *e) {
     if (e->key() == Qt::Key_Escape) {
         close();
@@ -599,18 +609,36 @@ void SelectionOverlay::keyPressEvent(QKeyEvent *e) {
         points.translate(d);
     }
     selected = selected.intersected(frame.image.rect());
-    update();
+    if (selectionReady && !dragging)
+        finishSelection();
+    else
+        update();
 }
 void SelectionOverlay::wheelEvent(QWheelEvent *e) {
     zoom = qBound(2, zoom + (e->angleDelta().y() > 0 ? -1 : 1), 24);
     update();
 }
+/**
+ * @brief 提交有效选区，让工具栏和剪贴板共享裁剪结果。
+ * @details 跳过空选区。首次提交时通知应用关闭其他覆盖层。
+ */
 void SelectionOverlay::finishSelection() {
-    if (selected.width() < 1 || selected.height() < 1)
+    selectionReady = selected.width() >= 1 && selected.height() >= 1;
+    if (!selectionReady)
         return;
     hoverSelection = false;
-    selectionReady = true;
+    // 合成器可能已预先裁剪，首次提交仍需复制。
+    const bool changed = !selectionNotified || preparedSelection != selected;
     prepareQuickEditor();
+    if (!editing || preparedSelection != selected) {
+        selectionReady = false;
+        return;
+    }
+    if (changed) {
+        selectionCopyPending =
+            editing->settings.value("general/autoCopy", true).toBool();
+        copyCommittedSelection();
+    }
     if (!selectionNotified) {
         selectionNotified = true;
         emit selectionFinalized();
@@ -618,11 +646,32 @@ void SelectionOverlay::finishSelection() {
     updateCursor(handleAt(cursor));
     update();
 }
+/**
+ * @brief 将已提交的原始选区写入系统剪贴板。
+ * @details Wayland 选区可能在窗口取得焦点前到达，需要延后写入。
+ */
+void SelectionOverlay::copyCommittedSelection() {
+    if (!selectionCopyPending || currentPhase == Phase::Cancelled)
+        return;
+    if (QGuiApplication::platformName().contains("wayland") && !isActiveWindow())
+        return;
+    selectionCopyPending = false;
+    QApplication::clipboard()->setImage(editing->document.original());
+}
 void SelectionOverlay::prepareQuickEditor() {
     if (currentPhase != Phase::Selecting || selected.width() < 1 || selected.height() < 1)
         return;
     if (!editing || preparedSelection != selected) {
-        auto image = anchoredSelection ? frame.image : maskedSelection(frame.image, path());
+        QImage image;
+        const auto bounds = selected.toAlignedRect();
+        const bool rectangular = mode == CaptureMode::Region || mode == CaptureMode::Window ||
+                                 mode == CaptureMode::FullScreen;
+        if (anchoredSelection || (rectangular && selected == QRectF(frame.image.rect())))
+            image = frame.image;
+        else if (rectangular && selected == QRectF(bounds))
+            image = frame.image.copy(bounds);
+        else
+            image = maskedSelection(frame.image, path());
         if (image.isNull())
             return;
         if (!editing)
@@ -675,11 +724,16 @@ void SelectionOverlay::showQuickCanvas() {
         emit quickEditingStarted();
     }
 }
+/**
+ * @brief 确认当前选区并显示即时编辑画布。
+ * @details 直接进入编辑的模式也先提交选区。
+ */
 void SelectionOverlay::beginQuickEditing() {
     if (currentPhase != Phase::Selecting)
         return;
-    prepareQuickEditor();
-    showQuickCanvas();
+    finishSelection();
+    if (selectionReady)
+        showQuickCanvas();
 }
 void SelectionOverlay::createToolbar() {
     toolbar = new QFrame(this);
@@ -889,6 +943,16 @@ void SelectionOverlay::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
     fitToolbar();
     positionEditor();
+}
+/**
+ * @brief 窗口激活后发布先前提交的选区。
+ * @param event Qt 提供的窗口状态变化事件。
+ */
+void SelectionOverlay::changeEvent(QEvent *event) {
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::ActivationChange && selectionCopyPending &&
+        isActiveWindow())
+        QTimer::singleShot(0, this, &SelectionOverlay::copyCommittedSelection);
 }
 void SelectionOverlay::closeEvent(QCloseEvent *event) {
     if (!finalized) {

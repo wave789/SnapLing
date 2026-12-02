@@ -13,7 +13,7 @@ namespace SnapLing {
 PinWindow::PinWindow(QImage i) : image(std::move(i)) {
     setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint);
     setAttribute(Qt::WA_DeleteOnClose);
-    setWindowTitle("SnapLing 贴图 · 右键菜单");
+    setWindowTitle("SnapLing 桌面钉图 · 右键菜单");
     resize(image.size().scaled(640, 480, Qt::KeepAspectRatio));
     setMinimumSize(80, 60);
     show();
@@ -42,14 +42,14 @@ void PinWindow::wheelEvent(QWheelEvent *e) {
 void PinWindow::contextMenuEvent(QContextMenuEvent *e) {
     QMenu m;
     auto *copy = m.addAction("复制图片"), *save = m.addAction("保存图片…"),
-         *top = m.addAction("始终置顶（取决于桌面支持）"), *close = m.addAction("关闭贴图");
+         *top = m.addAction("始终置顶（取决于桌面支持）"), *close = m.addAction("关闭钉图");
     top->setCheckable(true);
     top->setChecked(windowFlags() & Qt::WindowStaysOnTopHint);
     auto *choice = m.exec(e->globalPos());
     if (choice == copy)
         QApplication::clipboard()->setImage(image);
     if (choice == save) {
-        auto f = QFileDialog::getSaveFileName(this, "保存贴图", {}, "PNG (*.png)");
+        auto f = QFileDialog::getSaveFileName(this, "保存钉图", {}, "PNG (*.png)");
         if (!f.isEmpty() && !image.save(f))
             QMessageBox::warning(this, "保存失败", "无法写入图片");
     }

@@ -9,17 +9,70 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPainter>
+#include <QPainterPath>
+#include <QFontMetricsF>
 #include <QSaveFile>
 #include <cmath>
 namespace SnapLing {
-QRectF Annotation::bounds() const {
+namespace {
+QFont textFont(QFont font) {
+    if (font.pixelSize() < 1)
+        font.setPixelSize(24);
+    return font;
+}
+QRectF textArea(QPointF origin, QSize imageSize) {
+    return {origin, QSizeF(qMax(100., imageSize.width() - origin.x()),
+                           qMax(100., imageSize.height() - origin.y()))};
+}
+qreal numberRadius(qreal width) {
+    return 11 + width;
+}
+QPolygonF arrowHead(const Annotation &a) {
+    const auto tip = a.points.last();
+    const auto direction = tip - a.points.first();
+    const auto angle = std::atan2(direction.y(), direction.x());
+    const auto len = qMax(10., a.width * 4);
+    return {tip, tip - QPointF(std::cos(angle - .5) * len, std::sin(angle - .5) * len),
+                 tip - QPointF(std::cos(angle + .5) * len, std::sin(angle + .5) * len)};
+}
+}
+QRectF Annotation::bounds(QSize imageSize) const {
     auto r = points.boundingRect();
     if (tool == Tool::Text)
-        return QRectF(r.topLeft(),
-                      QSizeF(qMax(40, text.size() * font.pixelSize()), qMax(24, font.pixelSize() * 2)));
-    if (tool == Tool::Number)
-        return QRectF(r.topLeft() - QPointF(15, 15), QSizeF(30, 30));
-    return r.normalized().adjusted(-width, -width, width, width);
+        return QFontMetricsF(textFont(font)).boundingRect(textArea(r.topLeft(), imageSize),
+                                                         Qt::TextWordWrap, text);
+    if (tool == Tool::Number) {
+        const auto radius = numberRadius(width) + width / 2;
+        return r.adjusted(-radius, -radius, radius, radius);
+    }
+    if (tool == Tool::Arrow && points.size() >= 2)
+        r = r.united(arrowHead(*this).boundingRect());
+    const auto pad = tool == Tool::Highlighter ? qMax(6., width * 2) : width / 2;
+    return r.normalized().adjusted(-pad, -pad, pad, pad);
+}
+bool Annotation::hit(QPointF point, QSize imageSize, qreal tolerance, bool includeInterior) const {
+    if (points.isEmpty() || !bounds(imageSize).adjusted(-tolerance, -tolerance, tolerance, tolerance).contains(point))
+        return false;
+    if (tool == Tool::Text || tool == Tool::Number || tool == Tool::Mosaic || tool == Tool::Blur)
+        return true;
+    QPainterPath path;
+    const auto rect = points.boundingRect();
+    if (tool == Tool::Rectangle)
+        path.addRect(rect);
+    else if (tool == Tool::Ellipse)
+        path.addEllipse(rect);
+    else {
+        path.addPolygon(points);
+        if (tool == Tool::Arrow && points.size() >= 2 && arrowHead(*this).containsPoint(point, Qt::OddEvenFill))
+            return true;
+    }
+    if (includeInterior && (tool == Tool::Rectangle || tool == Tool::Ellipse) && path.contains(point))
+        return true;
+    QPainterPathStroker stroke;
+    stroke.setWidth((tool == Tool::Highlighter ? qMax(12., width * 4) : width) + 2 * tolerance);
+    stroke.setCapStyle(Qt::RoundCap);
+    stroke.setJoinStyle(Qt::RoundJoin);
+    return stroke.createStroke(path).contains(point);
 }
 Document::Document(QImage i, QObject *p) : QObject(p) {
     reset(std::move(i));
@@ -77,13 +130,8 @@ void Document::paintAnnotation(QPainter &p, const QImage &image, const Annotatio
     case Tool::Arrow: {
         p.drawLine(first, last);
         if (a.tool == Tool::Arrow) {
-            double angle = std::atan2(last.y() - first.y(), last.x() - first.x()),
-                   len = qMax(10., a.width * 4);
-            QPolygonF head;
-            head << last << last - QPointF(std::cos(angle - .5) * len, std::sin(angle - .5) * len)
-                 << last - QPointF(std::cos(angle + .5) * len, std::sin(angle + .5) * len);
             p.setBrush(a.color);
-            p.drawPolygon(head);
+            p.drawPolygon(arrowHead(a));
         }
         break;
     }
@@ -96,24 +144,20 @@ void Document::paintAnnotation(QPainter &p, const QImage &image, const Annotatio
         p.drawPolyline(a.points);
         break;
     case Tool::Text: {
-        auto f = a.font;
-        if (f.pixelSize() < 1)
-            f.setPixelSize(24);
-        p.setFont(f);
-        p.drawText(QRectF(first, QSizeF(qMax(100., image.width() - first.x()),
-                                        qMax(100., image.height() - first.y()))),
-                   Qt::TextWordWrap, a.text);
+        p.setFont(textFont(a.font));
+        p.drawText(textArea(first, image.size()), Qt::TextWordWrap, a.text);
         break;
     }
     case Tool::Number: {
         p.setBrush(a.color);
-        p.drawEllipse(first, 14, 14);
-        p.setPen(Qt::white);
+        const auto radius = numberRadius(a.width);
+        p.drawEllipse(first, radius, radius);
+        p.setPen(qGray(a.color.rgb()) > 160 ? Qt::black : Qt::white);
         QFont font;
-        font.setPixelSize(18);
+        font.setPixelSize(qRound(18 * radius / 14));
         font.setBold(true);
         p.setFont(font);
-        p.drawText(QRectF(first - QPointF(14, 14), QSizeF(28, 28)), Qt::AlignCenter, a.text);
+        p.drawText(QRectF(first - QPointF(radius, radius), QSizeF(2 * radius, 2 * radius)), Qt::AlignCenter, a.text);
         break;
     }
     case Tool::Mosaic:
@@ -144,16 +188,18 @@ QTransform Document::imageTransform() const {
     }
     return QTransform::fromTranslate(-crop.x(), -crop.y()) * r * flip;
 }
-QImage Document::render() const {
+QImage Document::render(int omitAnnotation) const {
     if (source.isNull())
         return {};
-    QImage out = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    QPainter p(&out);
-    if (current.translationMode != 0)
-        drawTranslations(p, source, current.translations, current.panel);
-    for (const auto &a : current.annotations)
-        paintAnnotation(p, source, a);
-    p.end();
+    QImage out = source;
+    if (!current.annotations.isEmpty() || (current.translationMode != 0 && !current.translations.isEmpty())) {
+        QPainter p(&out);
+        if (current.translationMode != 0)
+            drawTranslations(p, source, current.translations, current.panel);
+        for (int i = 0; i < current.annotations.size(); ++i)
+            if (i != omitAnnotation)
+                paintAnnotation(p, source, current.annotations[i]);
+    }
     if (current.crop != source.rect())
         out = out.copy(current.crop.intersected(source.rect()));
     if (current.rotation % 360)
@@ -173,7 +219,7 @@ bool Document::exportImage(QString path, QString &error, QColor bg, int quality)
     if (current.translationMode != 0)
         for (const auto &u : current.translations) {
             if (rendersTranslation(u) && fitTranslation(u.target, u.box, source.size(), u.fontSize).overflow) {
-                error = "部分译文无法完整放入图像。请关闭原地翻译后导出，或保存工程保留完整文本。";
+                error = "部分译文无法完整放入图像。请关闭原地翻译后导出，或保存可编辑副本保留完整文本。";
                 return false;
             }
         }

@@ -10,6 +10,12 @@
 #else
 #include <X11/Xlib.h>
 #endif
+/**
+ * @brief 初始化 Qt 和单实例服务，再把启动命令交给应用。
+ * @param argc 系统传入的命令行参数数量。
+ * @param argv 包含程序名和启动选项的参数数组。
+ * @return 命令转发成功时返回 0，实例服务失败时返回 2，否则返回应用退出码。
+ */
 int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
     auto setDpi = reinterpret_cast<BOOL(WINAPI *)(DPI_AWARENESS_CONTEXT)>(
@@ -32,7 +38,7 @@ int main(int argc, char **argv) {
     Q_INIT_RESOURCE(resources);
     app.setApplicationName("SnapLing");
     app.setOrganizationName("SnapLing");
-    app.setApplicationVersion("0.5.4");
+    app.setApplicationVersion(QStringLiteral(SNAPLING_VERSION));
     app.setQuitOnLastWindowClosed(false);
     app.setWindowIcon(QIcon(":/snapling.svg"));
     QCommandLineParser parser;
@@ -45,7 +51,7 @@ int main(int argc, char **argv) {
     activationOption.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(activationOption);
     parser.addOption({"delay", "延时秒数", "seconds"});
-    parser.addOption({"open", "打开图像或工程", "path"});
+    parser.addOption({"open", "打开图片或可编辑副本", "path"});
     parser.addOption({"exit-after", "自动退出，用于启动验证（毫秒）", "milliseconds"});
     parser.process(app);
     auto arguments = app.arguments().mid(1);

@@ -5,6 +5,7 @@
 #include "settings/Settings.h"
 #include "translation/TranslationProvider.h"
 #include <QMainWindow>
+class QToolBar;
 namespace SnapLing {
 class EditorWindow final : public QMainWindow {
     Q_OBJECT
@@ -25,16 +26,20 @@ class EditorWindow final : public QMainWindow {
   signals:
     void settingsRequested();
 
+  protected:
+    void changeEvent(QEvent *event) override;
+
   private:
+    void updateCommandBarColors();
     void saveImage();
     void saveProject();
-    void exportText();
     void sensitive();
     void requestTranslationApproval(QString endpoint);
     std::shared_ptr<EditorSession> editing;
     Settings &settings;
     Document &doc;
     Canvas *canvas;
+    QToolBar *actions = nullptr, *output = nullptr;
     QString savedPath;
     QAction *cancelAction;
 };

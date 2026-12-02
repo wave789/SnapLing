@@ -1552,6 +1552,29 @@ class TestCaptureFlow : public QObject {
         }
         QCOMPARE(screenCast.created, 0);
     }
+    /**
+     * @brief 验证关闭自动复制后，框选和调整都保留剪贴板内容。
+     */
+    void disabledSelectionAutoCopyKeepsClipboard() {
+        Settings settings(images.filePath("auto-copy-disabled.ini"));
+        settings.set("general/autoCopy", false);
+        ProviderConfig config;
+        auto session = std::make_shared<EditorSession>(QImage(), settings, config);
+        CaptureFrame frame;
+        frame.desktop = QGuiApplication::primaryScreen()->geometry();
+        frame.image = image;
+        SelectionOverlay overlay(frame, CaptureMode::Region, nullptr, session);
+        auto *clipboard = QApplication::clipboard();
+        const QString previous = "保留原剪贴板内容";
+        clipboard->setText(previous);
+
+        QTest::mousePress(&overlay, Qt::LeftButton, Qt::NoModifier, {50, 50});
+        QTest::mouseRelease(&overlay, Qt::LeftButton, Qt::NoModifier, {200, 170});
+        QVERIFY(overlay.isSelectionReady());
+        QCOMPARE(clipboard->text(), previous);
+        QTest::keyClick(&overlay, Qt::Key_Right);
+        QCOMPARE(clipboard->text(), previous);
+    }
     void waylandOutputsExposeFrozenOverlays() {
         if (!QGuiApplication::platformName().contains("wayland"))
             QSKIP("需要真实 Wayland compositor；常规 D-Bus 测试使用 minimal QPA");

@@ -1,7 +1,6 @@
 #include "EditorSession.h"
 #include "history/HistoryStore.h"
 #include "image/ImageProcessor.h"
-#include "platform/SecretStore.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
@@ -188,7 +187,7 @@ void EditorSession::startTranslation() {
         return;
     }
     if (config.backend == TranslationBackend::BaiduGeneral && config.sessionKey.isEmpty()) {
-        config.sessionKey = SecretStore::loadBaiduTranslationSecret(config.appId);
+        config.sessionKey = settings.baiduSecret(config.appId);
         qInfo("baidu_keyring_loaded=%d", !config.sessionKey.isEmpty());
     }
     requestConfig = config;

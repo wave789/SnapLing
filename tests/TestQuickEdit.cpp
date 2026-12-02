@@ -221,9 +221,16 @@ class TestQuickEdit : public QObject {
         QCOMPARE(overlay->session()->document.state().annotations.size(), 1);
         QVERIFY(windows<EditorWindow>().isEmpty());
     }
+    /**
+     * @brief 验证框选和调整完成后复制，拖动中保留上次结果。
+     */
     void adjustSelectionBeforeEditing() {
+        auto *clipboard = QApplication::clipboard();
+        clipboard->setText("选区提交前的内容");
         capture(QRect(80, 70, 420, 260), true, false, false);
         QVERIFY(overlay && overlay->isSelectionReady());
+        const auto initialImage = overlay->session()->document.original();
+        QCOMPARE(clipboard->image(), initialImage);
         auto *toolbar = overlay->findChild<QFrame *>("quickToolbar");
         QVERIFY(toolbar && toolbar->isVisible());
         QVERIFY(overlay->canvasWidget());
@@ -235,8 +242,13 @@ class TestQuickEdit : public QObject {
         const auto center = initial.center();
         QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, center);
         QTest::mouseMove(overlay, center + QPoint(35, 22), 20);
-        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier, center + QPoint(35, 22));
+        // 平移后尺寸相同，比较像素来验证换图时机。
+        QCOMPARE(clipboard->image(), initialImage);
+        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier,
+                            center + QPoint(35, 22));
         QVERIFY(overlay->isSelectionReady());
+        QVERIFY(clipboard->image() != initialImage);
+        QCOMPARE(clipboard->image(), overlay->session()->document.original());
         QCOMPARE(overlay->selectionWidgetRect().size(), initial.size());
         QCOMPARE(overlay->selectionWidgetRect().topLeft(), initial.topLeft() + QPoint(35, 22));
         QVERIFY(toolbar->pos() != initialToolbarPosition);
@@ -258,6 +270,7 @@ class TestQuickEdit : public QObject {
         const auto resized = overlay->selectionWidgetRect();
         QVERIFY(qAbs(resized.width() - movedAgain.width() - 45) <= 1);
         QVERIFY(qAbs(resized.height() - movedAgain.height() - 30) <= 1);
+        QCOMPARE(clipboard->image(), overlay->session()->document.original());
 
         const auto left = QPoint(resized.left(), resized.center().y());
         QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, left);
@@ -266,13 +279,20 @@ class TestQuickEdit : public QObject {
         QVERIFY(overlay->isSelectionReady());
         const auto resizedAgain = overlay->selectionWidgetRect();
         QVERIFY(qAbs(resizedAgain.width() - resized.width() - 15) <= 1);
+        const auto beforeKeyboard = overlay->selection();
+        QTest::keyClick(overlay, Qt::Key_Right);
+        QCOMPARE(overlay->selection(), beforeKeyboard.translated(1, 0));
+        QCOMPARE(clipboard->image(), overlay->session()->document.original());
+        QTest::keyClick(overlay, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(overlay->selection(),
+                 beforeKeyboard.translated(1, 0).adjusted(0, 0, 0, 1));
+        QCOMPARE(clipboard->image(), overlay->session()->document.original());
 
         click("箭头");
         QTRY_COMPARE(overlay->phase(), SelectionOverlay::Phase::QuickEditing);
         QVERIFY(overlay->canvasWidget()->isVisible());
-        const qreal dpr = overlay->devicePixelRatioF();
         QCOMPARE(overlay->session()->document.original().size(),
-                 QSize(qRound(resizedAgain.width() * dpr), qRound(resizedAgain.height() * dpr)));
+                 overlay->selection().toAlignedRect().size());
     }
     void nativeMouseRelease() {
         capture(QRect(15, 15, 765, 475), true, true);

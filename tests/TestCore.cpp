@@ -13,6 +13,7 @@
 #include "translation/TranslationProvider.h"
 #include "ui/EditorWindow.h"
 #include "ui/SettingsDialog.h"
+#include "ui/ToolIcons.h"
 #ifndef Q_OS_WIN
 #include "platform/linux/wayland/WaylandCapture.h"
 #endif
@@ -40,6 +41,9 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QTextEdit>
+#include <QToolButton>
+#include <QWheelEvent>
 #include <QUrlQuery>
 #include <QtTest>
 using namespace SnapLing;
@@ -103,6 +107,161 @@ class TestCore : public QObject {
         qRegisterMetaType<QVector<OcrLine>>();
         qRegisterMetaType<QVector<TranslationUnit>>();
         QStandardPaths::setTestModeEnabled(true);
+    }
+    void toolbarIconPixmap() {
+        const QSize size(20, 20);
+        for (const auto &icon : {toolIcon(ToolIcon::Arrow), toolIcon(ToolIcon::Rotate, true),
+                                 toolIcon(ToolIcon::Copy, false)}) {
+            for (qreal scale : {1., 1.5, 2.}) {
+                for (auto mode : {QIcon::Normal, QIcon::Active, QIcon::Disabled}) {
+                    for (auto state : {QIcon::Off, QIcon::On}) {
+                        const auto pm = icon.pixmap(size, scale, mode, state);
+                        QCOMPARE(pm.size(), size * scale);
+                        QCOMPARE(pm.devicePixelRatio(), scale);
+                        const auto actual = pm.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+                        QCOMPARE(actual.pixelColor(0, 0).alpha(), 0);
+                        QImage expected(pm.size(), QImage::Format_ARGB32_Premultiplied);
+                        expected.fill(Qt::transparent);
+                        QPainter painter(&expected);
+                        icon.paint(&painter, expected.rect(), Qt::AlignCenter, mode, state);
+                        painter.end();
+                        for (int y = 0; y < expected.height(); ++y)
+                            for (int x = 0; x < expected.width(); ++x)
+                                QCOMPARE(actual.pixel(x, y), expected.pixel(x, y));
+                    }
+                }
+            }
+        }
+    }
+    void lightEditorCommandBars() {
+        const auto savedPalette = QApplication::palette();
+        const auto restore = qScopeGuard([savedPalette] { QApplication::setPalette(savedPalette); });
+        QPalette dark = savedPalette;
+        dark.setColor(QPalette::Window, QColor("#202631"));
+        dark.setColor(QPalette::Button, QColor("#303949"));
+        dark.setColor(QPalette::ButtonText, Qt::white);
+        QApplication::setPalette(dark);
+        QTemporaryDir temp;
+        Settings settings(temp.filePath("settings.ini"));
+        ProviderConfig config;
+        EditorWindow editor(sample(), settings, config);
+        editor.resize(1150, 650);
+        editor.show();
+        QCoreApplication::processEvents();
+        // 模拟桌面仍给原生按钮分配深色，编辑器已经切到浅色。
+        QPalette light = dark;
+        const QColor background("#f6f8fc");
+        light.setColor(QPalette::Window, background);
+        QApplication::setPalette(light);
+        QCoreApplication::processEvents();
+        auto button = [&editor](QString name) -> QToolButton * {
+            for (auto *b : editor.findChildren<QToolButton *>())
+                if (b->defaultAction() && b->defaultAction()->text() == name)
+                    return b;
+            return nullptr;
+        };
+        auto containsColor = [](const QImage &image, QColor color) {
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x) {
+                    const auto pixel = image.pixelColor(x, y);
+                    // 字形边缘会与底色混合，允许少量抗锯齿色差。
+                    if (qAbs(pixel.red() - color.red()) <= 12 && qAbs(pixel.green() - color.green()) <= 12 &&
+                        qAbs(pixel.blue() - color.blue()) <= 12 && pixel.alpha() == 255)
+                        return true;
+                }
+            return false;
+        };
+        auto rendered = [&editor](QToolButton *b) {
+            return editor.grab(QRect(b->mapTo(&editor, QPoint()), b->size())).toImage();
+        };
+        for (const auto &name : {"恢复裁剪", "水平翻转", "垂直翻转", "OCR", "取消任务", "保存图片"}) {
+            auto *b = button(name);
+            QVERIFY2(b && b->isVisible(), name);
+            const auto pixels = rendered(b);
+            QVERIFY2(containsColor(pixels, background), name);
+            QVERIFY2(containsColor(pixels, b->isEnabled() ? QColor("#1c2535") : QColor("#667282")), name);
+        }
+        editor.document()->change([](auto &state) {
+            state.translations = {{"line", "Hello", "你好", "中文", "done", {5, 5, 100, 24}}};
+            state.translationMode = 1;
+        });
+        auto *translation = button("原地翻译");
+        QVERIFY(translation && translation->isChecked());
+        const auto checked = rendered(translation);
+        QVERIFY(containsColor(checked, QColor("#ceeade")));
+        QVERIFY(containsColor(checked, QColor("#047857")));
+        QApplication::setPalette(dark);
+        QCoreApplication::processEvents();
+        QVERIFY(containsColor(rendered(translation), QColor("#08b783")));
+    }
+    void revisitAdvancedAnnotations() {
+        QTemporaryDir tmp;
+        Settings settings(tmp.filePath("settings.ini"));
+        ProviderConfig config;
+        QImage image(500, 300, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        EditorWindow editor(image, settings, config);
+        editor.show();
+        QCoreApplication::processEvents();
+        auto *canvas = editor.canvasWidget();
+        auto *doc = editor.document();
+        auto point = [canvas](qreal x, qreal y) { return canvas->sourceToWidget().map(QPointF(x, y)).toPoint(); };
+        auto drag = [canvas](QPoint from, QPoint to) {
+            QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, from);
+            QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, to);
+        };
+
+        canvas->setTool(Tool::Ellipse);
+        QAction *blue = nullptr;
+        for (auto *action : editor.findChildren<QAction *>())
+            if (action->text() == "蓝色")
+                blue = action;
+        QVERIFY(blue && blue->isEnabled());
+        blue->trigger();
+        drag(point(30, 40), point(130, 100));
+        QCOMPARE(doc->state().annotations.size(), 1);
+        canvas->setTool(Tool::Text);
+        QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, point(200, 60));
+        auto *input = qobject_cast<QTextEdit *>(QApplication::focusWidget());
+        QVERIFY(input);
+        input->setPlainText("两行文字\nsecond line");
+        QTest::keyClick(input, Qt::Key_Return, Qt::ControlModifier);
+        QCOMPARE(doc->state().annotations.size(), 2);
+
+        canvas->setTool(Tool::Arrow);
+        drag(point(80, 40), point(100, 60)); // 从椭圆笔迹开始移动
+        QCOMPARE(doc->state().annotations.size(), 2);
+        QCOMPARE(canvas->currentStyle().tool, Tool::Ellipse);
+        QCOMPARE(canvas->color(), blue->data().value<QColor>());
+        auto moved = doc->state().annotations.first().points.boundingRect();
+        QVERIFY(QLineF(moved.topLeft(), QPointF(50, 60)).length() < 2);
+        const auto corner = canvas->sourceToWidget().map(moved.bottomRight()).toPoint();
+        drag(corner, point(175, 145));
+        QVERIFY(doc->state().annotations.first().points.boundingRect().width() > moved.width() + 15);
+        doc->undo();
+        QCOMPARE(doc->state().annotations.first().points.boundingRect(), moved);
+        doc->redo();
+
+        const QPoint text = point(207, 70);
+        QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, text);
+        QTest::mouseDClick(canvas, Qt::LeftButton, Qt::NoModifier, text);
+        input = qobject_cast<QTextEdit *>(QApplication::focusWidget());
+        QVERIFY(input);
+        input->setPlainText("再编辑");
+        QTest::keyClick(input, Qt::Key_Return, Qt::ControlModifier);
+        QCOMPARE(doc->state().annotations.size(), 2);
+        QCOMPARE(doc->state().annotations.last().text, QString("再编辑"));
+
+        const int before = canvas->zoomPercent();
+        QWheelEvent wheel(QPointF(text), QPointF(canvas->mapToGlobal(text)), {}, QPoint(0, 120),
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(canvas, &wheel);
+        QVERIFY(canvas->zoomPercent() > before);
+        bool showsZoom = false;
+        for (auto *label : editor.findChildren<QLabel *>())
+            if (label->accessibleName() == "画布缩放比例")
+                showsZoom = label->text() == QString("缩放 %1%").arg(canvas->zoomPercent());
+        QVERIFY(showsZoom);
     }
     void negativeMonitorCoordinates() {
         CaptureFrame f;
@@ -657,7 +816,7 @@ class TestCore : public QObject {
             settings.saveProvider(p);
         }
         Settings settings(path);
-        QCOMPARE(settings.value("schemaVersion").toInt(), 2);
+        QCOMPARE(settings.value("schemaVersion").toInt(), 3);
         QCOMPARE(settings.provider().model, QString("test"));
         QCOMPARE(settings.provider().backend, TranslationBackend::BaiduGeneral);
         QCOMPARE(settings.provider().appId, QString("baidu-app-id"));
@@ -783,13 +942,23 @@ class TestCore : public QObject {
         QVERIFY(SecretStore::store("test-key", "encrypted-by-system"));
         QCOMPARE(SecretStore::load("test-key"), QString("encrypted-by-system"));
         QVERIFY(SecretStore::store("baidu-general-secret", "cached-baidu-key"));
-        Settings settings(tmp.filePath("settings.ini"));
-        ProviderConfig config;
-        config.backend = TranslationBackend::BaiduGeneral;
+        const auto path = tmp.filePath("settings.ini");
+        {
+            QSettings legacy(path, QSettings::IniFormat);
+            legacy.setValue("schemaVersion", 2);
+            legacy.setValue("ai/backend", "baidu");
+            legacy.setValue("ai/appId", "legacy-account");
+        }
+        Settings settings(path);
+        QVERIFY(settings.baiduSecret("different-account").isEmpty());
+        auto config = settings.provider();
+        QCOMPARE(config.keyEnv, QString("BAIDU_TRANSLATE_SECRET_KEY"));
         SettingsDialog dialog(settings, config);
         auto *secret = dialog.findChild<QLineEdit *>("translationSecret");
         QVERIFY(secret);
         QCOMPARE(secret->text(), QString("cached-baidu-key"));
+        QCOMPARE(SecretStore::loadBaiduTranslationSecret(config.appId), secret->text());
+        QVERIFY(settings.baiduSecret("different-account").isEmpty());
         QVERIFY(SecretStore::remove("test-key"));
         QVERIFY(SecretStore::load("test-key").isEmpty());
     }
@@ -810,7 +979,7 @@ class TestCore : public QObject {
         });
         qputenv("PATH", (tmp.path() + ":" + oldPath).toUtf8());
         qunsetenv("BAIDU_TRANSLATE_SECRET_KEY");
-        QVERIFY(SecretStore::store(SecretStore::baiduTranslationCredential(), "cached-secret"));
+        QVERIFY(SecretStore::store(SecretStore::baiduTranslationCredential("configured-app"), "cached-secret"));
 
         Settings settings(tmp.filePath("settings.ini"));
         ProviderConfig config;
@@ -929,7 +1098,7 @@ class TestCore : public QObject {
             qputenv("XDG_SESSION_TYPE", session.toUtf8());
         });
         Settings settings(path);
-        QCOMPARE(settings.value("schemaVersion").toInt(), 2);
+        QCOMPARE(settings.value("schemaVersion").toInt(), 3);
         QCOMPARE(settings.value("capture/waylandMethod").toString(), QString("compositor"));
     }
     void thinkingSettings_data() {

@@ -52,6 +52,7 @@ class SelectionOverlay final : public QWidget {
     void keyPressEvent(QKeyEvent *) override;
     void wheelEvent(QWheelEvent *) override;
     void resizeEvent(QResizeEvent *) override;
+    void changeEvent(QEvent *) override;
     void closeEvent(QCloseEvent *) override;
     void enterEvent(QEnterEvent *) override;
     void leaveEvent(QEvent *) override;
@@ -77,6 +78,7 @@ class SelectionOverlay final : public QWidget {
     ResizeHandle handleAt(QPointF point) const;
     void updateCursor(ResizeHandle handle);
     void finishSelection();
+    void copyCommittedSelection();
     void prepareQuickEditor();
     void showQuickCanvas();
     void beginQuickEditing();
@@ -93,7 +95,7 @@ class SelectionOverlay final : public QWidget {
     QPointF pressPosition;
     QPolygonF points;
     bool dragging = false, moving = false, resizing = false;
-    bool selectionReady = false, adjustingSelection = false;
+    bool selectionReady = false;
     ResizeHandle resizeHandle = ResizeHandle::None;
     bool hoverSelection = false;
     int zoom = 6;
@@ -109,6 +111,7 @@ class SelectionOverlay final : public QWidget {
     qint64 displayPixmapSource = -1;
     QSize displayPixmapSize;
     QRectF preparedSelection;
+    bool selectionCopyPending = false; ///< 已确认且等待复制的选区。
     bool selectionNotified = false;
     bool quickEditingNotified = false;
     bool finalized = false;

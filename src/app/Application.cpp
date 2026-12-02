@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QSplitter>
+#include <QStyle>
 #include <QStyleFactory>
 #include <QThreadPool>
 #include <QTimer>
@@ -119,7 +120,7 @@ Application::Application(QObject *p, std::unique_ptr<ICaptureBackend> captureBac
         if (ok)
             capture(CaptureMode(modeBox->currentIndex()), false, false, sec);
     });
-    button("打开图片/工程", [this] { open(); });
+    button("打开图片或可编辑副本", [this] { open(); });
     button("从剪贴板导入", [this] {
         auto image = QApplication::clipboard()->image();
         if (image.isNull())
@@ -689,7 +690,6 @@ void Application::showCaptureOverlays(CaptureFrame frame) {
     for (qsizetype index = 0; index < views.size(); ++index) {
         auto &view = views[index];
         const bool compositorSelection = view.hasSelectionViewport();
-        auto session = std::make_shared<EditorSession>(QImage(), settings, config);
         const bool activate = index == views.size() - 1;
         const auto token = activate ? captureActivationToken : QString();
         if (activate)
@@ -701,8 +701,9 @@ void Application::showCaptureOverlays(CaptureFrame frame) {
 #endif
         const bool reusePrepared = preparedCaptureOverlay && preparedCaptureOverlay->matchesPreparedFrame(view);
         auto *overlay = reusePrepared ? preparedCaptureOverlay.data()
-                                     : new SelectionOverlay(view, pendingMode, nullptr, session,
-                                         waitsForInput ? QString() : token, activate && !waitsForInput);
+                                     : new SelectionOverlay(view, pendingMode, nullptr,
+                                           std::make_shared<EditorSession>(QImage(), settings, config),
+                                           waitsForInput ? QString() : token, activate && !waitsForInput);
         if (preparedCaptureOverlay && !reusePrepared)
             preparedCaptureOverlay->close();
         preparedCaptureOverlay.clear();
@@ -783,8 +784,8 @@ void Application::edit(std::shared_ptr<EditorSession> session) {
 }
 void Application::open(QString path) {
     if (path.isEmpty())
-        path = QFileDialog::getOpenFileName(&main, "打开图像或工程", {},
-                                            "图像与工程 (*.png *.jpg *.jpeg *.bmp *.webp *.snapling)");
+        path = QFileDialog::getOpenFileName(&main, "打开图片或可编辑副本", {},
+                                            "图片与可编辑副本 (*.png *.jpg *.jpeg *.bmp *.webp *.snapling)");
     if (path.isEmpty())
         return;
     if (path.endsWith(".snapling", Qt::CaseInsensitive)) {
@@ -820,6 +821,26 @@ void Application::settingsDialog() {
 }
 void Application::applyTheme() {
     int theme = settings.value("general/theme", 0).toInt();
+    // 工具图标和原生样式控件也读取调色板；切换主题时同步现有编辑窗口。
+    QPalette palette = qApp->style()->standardPalette();
+    if (theme == 1 || theme == 2) {
+        const bool dark = theme == 2;
+        const QColor background(dark ? "#202631" : "#f6f8fc");
+        const QColor field(dark ? "#303949" : "#ffffff");
+        const QColor text(dark ? "#e5e7eb" : "#1c2535");
+        palette.setColor(QPalette::Window, background);
+        palette.setColor(QPalette::Button, background);
+        palette.setColor(QPalette::Base, field);
+        palette.setColor(QPalette::AlternateBase, background);
+        for (auto role : {QPalette::WindowText, QPalette::ButtonText, QPalette::Text}) {
+            palette.setColor(role, text);
+            palette.setColor(QPalette::Disabled, role, dark ? QColor("#8994a5") : QColor("#737d8c"));
+        }
+        palette.setColor(QPalette::Highlight, dark ? QColor("#215f50") : QColor("#ceeade"));
+        palette.setColor(QPalette::HighlightedText, text);
+    }
+    // 空调色板让 Qt 恢复平台主题。
+    qApp->setPalette(theme == 0 ? QPalette() : palette);
     if (theme == 2)
         qApp->setStyleSheet(
             "QWidget{background:#202631;color:#e5e7eb} "
@@ -828,8 +849,14 @@ void Application::applyTheme() {
             "#526078;border-radius:4px} QPushButton:hover,QToolButton:hover{background:#3e4e67} "
             "QToolButton:checked{background:#1d4ed8}");
     else if (theme == 1)
-        qApp->setStyleSheet("QWidget{background:#f6f8fc;color:#1c2535} QPushButton,QToolButton{padding:6px} "
-                            "QLineEdit{background:white}");
+        qApp->setStyleSheet("QWidget{background:#f6f8fc;color:#1c2535} "
+                            "QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox,QMenu,QAbstractItemView"
+                            "{background:#ffffff;color:#1c2535;border:1px solid #cbd3de;padding:3px} "
+                            "QPushButton,QToolButton{background:#f6f8fc;border:1px solid transparent;"
+                            "border-radius:4px;padding:5px} "
+                            "QPushButton:hover,QToolButton:hover{background:#e5ebf2} "
+                            "QToolButton:checked,QMenu::item:selected{background:#ceeade;color:#134735} "
+                            "QWidget:disabled{color:#737d8c}");
     else
         qApp->setStyleSheet("");
 }

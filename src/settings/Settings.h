@@ -22,6 +22,7 @@ class Settings {
     bool contains(QString key) const;
     void set(QString key, QVariant value);
     ProviderConfig provider() const;
+    QString baiduSecret(const QString &appId) const;
     void saveProvider(const ProviderConfig &p);
     QString fileName() const {
         return store.fileName();

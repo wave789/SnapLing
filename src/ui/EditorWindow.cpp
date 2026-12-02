@@ -12,7 +12,8 @@
 #include <QHash>
 #include <QMessageBox>
 #include <QRegularExpression>
-#include <QSaveFile>
+#include <QLabel>
+#include <QShortcut>
 #include <QScrollArea>
 #include <QScreen>
 #include <QStatusBar>
@@ -55,7 +56,7 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
     auto *redo = historyAction("重做", ToolIcon::Redo, [this] { doc.redo(); },
                                QKeySequence("Ctrl+Shift+Z"));
     auto *rotate = historyAction(
-        "旋转", ToolIcon::Rotate,
+        "顺时针旋转 90°", ToolIcon::Rotate,
         [this] { doc.change([](auto &s) { s.rotation = (s.rotation + 90) % 360; }); });
     undo->setObjectName("advancedUndo");
     redo->setObjectName("advancedRedo");
@@ -67,7 +68,7 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
     });
     undo->setEnabled(doc.canUndo());
     redo->setEnabled(doc.canRedo());
-    auto *actions = addToolBar("截图操作");
+    actions = addToolBar("截图操作");
     actions->setMovable(false);
     auto action = [&](QString name, auto fn, QKeySequence shortcut = {}) {
         auto *a = actions->addAction(name);
@@ -81,14 +82,12 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
     action("垂直翻转", [this] { doc.change([](auto &s) { s.flipV = !s.flipV; }); });
     actions->addSeparator();
     action("OCR", [this] { runOcr(); }, QKeySequence("Ctrl+Shift+O"));
-    action("导出文字", [this] { exportText(); });
     auto *translation = action("原地翻译", [this] { translate(); });
     translation->setIcon(toolIcon(ToolIcon::Translate));
     translation->setCheckable(true);
     auto *translationButton = qobject_cast<QToolButton *>(actions->widgetForAction(translation));
     translationButton->setObjectName("translationButton");
     translationButton->setAccessibleName("原地翻译");
-    actions->setStyleSheet("QToolButton[translationActive=\"true\"]{background:#08b783;border-radius:5px}");
     auto updateTranslation = [translation, translationButton](bool enabled) {
         translation->setChecked(enabled);
         translation->setToolTip(enabled ? "取消翻译，恢复原图" : "原地翻译");
@@ -104,8 +103,18 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
     });
     updateTranslation(editing->isTranslationEnabled());
     auto *panel = new QComboBox;
-    panel->addItems({"自动背景", "纯色底板"});
-    actions->addWidget(panel);
+    panel->addItems({"译文背景：自动", "译文背景：纯色"});
+    panel->setAccessibleName("译文背景");
+    panel->setToolTip("自动模式使用文字周围的背景色；纯色模式使用浅色或深色底板遮盖原文。");
+    auto *panelAction = actions->addWidget(panel);
+    auto syncPanel = [this, panel, panelAction] {
+        const auto &state = doc.state();
+        panel->setCurrentIndex(state.panel ? 1 : 0);
+        panelAction->setVisible(state.translationMode != 0 &&
+                                std::any_of(state.translations.cbegin(), state.translations.cend(), rendersTranslation));
+    };
+    connect(&doc, &Document::changed, this, syncPanel);
+    syncPanel();
     connect(panel, qOverload<int>(&QComboBox::activated), this,
             [this](int i) { doc.change([i](auto &s) { s.panel = i == 1; }); });
     cancelAction = action("取消任务", [this] {
@@ -113,7 +122,7 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
     });
     cancelAction->setEnabled(editing->task() != EditorSession::Task::Idle || editing->awaitingApproval());
     addToolBarBreak();
-    auto *output = addToolBar("输出");
+    output = addToolBar("输出");
     output->setMovable(false);
     auto outputAction = [&](QString name, auto fn, QKeySequence shortcut = {}) {
         auto *a = output->addAction(name);
@@ -124,18 +133,20 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
     auto *copyAction = outputAction("复制", [this] { copy(); }, QKeySequence::Copy);
     copyAction->setToolTip("Ctrl+C：复制所选文字；没有文字选区时复制图片");
     outputAction("保存图片", [this] { saveImage(); }, QKeySequence::Save);
-    outputAction("保存工程", [this] { saveProject(); }, QKeySequence("Ctrl+Shift+S"));
+    outputAction("保存可编辑副本", [this] { saveProject(); }, QKeySequence("Ctrl+Shift+S"))
+        ->setToolTip("保存原图、标注和译文为 .snapling 文件。用 SnapLing 重新打开可继续编辑标注。");
     outputAction("复制文件路径", [this] {
         if (savedPath.isEmpty())
             saveImage();
         if (!savedPath.isEmpty())
             QApplication::clipboard()->setText(savedPath);
     });
-    outputAction("贴图", [this] { new PinWindow(doc.render()); });
-    outputAction("二维码", [this] {
+    outputAction("钉在桌面", [this] { new PinWindow(doc.render()); })
+        ->setToolTip("将当前图片钉为独立浮窗；置顶效果取决于桌面环境。");
+    outputAction("二维码识别", [this] {
         QString error;
         auto result = decodeQr(doc.render(), error);
-        QMessageBox::information(this, "二维码",
+        QMessageBox::information(this, "二维码识别",
                                  error.isEmpty() ? (result.isEmpty() ? "未识别到二维码" : result.join("\n\n"))
                                                  : error);
         if (!result.isEmpty())
@@ -149,7 +160,15 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
                                            QString::fromLatin1(QUrl::toPercentEncoding(text))));
     });
     outputAction("设置", [this] { emit settingsRequested(); });
-    outputAction("关闭", [this] { close(); }, QKeySequence(Qt::Key_Escape));
+    updateCommandBarColors();
+    connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this, &QWidget::close);
+    auto *zoom = new QLabel;
+    zoom->setAccessibleName("画布缩放比例");
+    zoom->setToolTip("图像像素与屏幕物理像素一一对应时为 100%");
+    statusBar()->addPermanentWidget(zoom);
+    auto showZoom = [zoom](int percent) { zoom->setText(QString("缩放 %1%").arg(percent)); };
+    connect(canvas, &Canvas::zoomChanged, this, showZoom);
+    showZoom(canvas->zoomPercent());
     connect(canvas, &Canvas::copyRequested, this, &EditorWindow::copy);
     connect(canvas, &Canvas::status, this, [this](QString m) { statusBar()->showMessage(m, 8000); });
     connect(editing.get(), &EditorSession::statusChanged, this, [this](QString message, bool) {
@@ -165,8 +184,35 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
         QTimer::singleShot(0, this, [this] { requestTranslationApproval(editing->translationEndpoint()); });
     savedPath = editing->savedPath();
     statusBar()->showMessage(editing->message().isEmpty()
-        ? "双击文字可修改；选择工具可移动/删除标注；滚轮缩放。Ctrl+A 全选文字，Ctrl+C 复制文字或图片。"
+        ? "拖动标注移动，拖动手柄调整大小，双击文字修改。Alt 可在标注上绘图，滚轮缩放。"
         : editing->message());
+}
+void EditorWindow::changeEvent(QEvent *event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange)
+        updateCommandBarColors();
+}
+void EditorWindow::updateCommandBarColors() {
+    if (!actions || !output)
+        return;
+    // 原生样式可能为文字按钮单独绘制底色，让这两排按钮直接使用编辑器的浅色背景。
+    const bool light = QApplication::palette().window().color().lightness() >= 128;
+    const QString sheet = light ? QStringLiteral(
+        "QToolBar{background:palette(window);border:0}"
+        "QToolButton{background:transparent;color:#1c2535;border:1px solid transparent;"
+        "border-radius:4px;padding:5px}"
+        "QToolButton:hover{background:#e5ebf2;color:#1c2535}"
+        "QToolButton:pressed{background:#d6e0eb;color:#1c2535}"
+        "QToolButton:checked{background:#ceeade;color:#134735;border-color:#9fcbb9}"
+        "QToolButton:disabled{background:transparent;color:#667282}"
+        "QComboBox,QComboBox QAbstractItemView,QMenu{background:#fff;color:#1c2535;"
+        "selection-background-color:#ceeade;selection-color:#134735;border:1px solid #cbd3de}"
+        "QComboBox{padding:3px}"
+        "QMenu::item:selected{background:#ceeade;color:#134735}")
+        : QStringLiteral("QToolButton[translationActive=\"true\"]{background:#08b783;border-radius:5px}");
+    for (auto *bar : {actions, output})
+        if (bar->styleSheet() != sheet)
+            bar->setStyleSheet(sheet);
 }
 EditorWindow::~EditorWindow() {
     disconnect(editing.get(), nullptr, this, nullptr);
@@ -222,7 +268,13 @@ void EditorWindow::saveImage() {
 }
 void EditorWindow::saveProject() {
     canvas->finishTextEdit(true);
-    auto path = QFileDialog::getSaveFileName(this, "保存可编辑工程", {}, "SnapLing (*.snapling)");
+    QFileDialog dialog(this, "保存可编辑副本");
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setNameFilter("SnapLing 可编辑副本 (*.snapling)");
+    dialog.setDefaultSuffix("snapling");
+    if (!dialog.exec())
+        return;
+    const auto path = dialog.selectedFiles().value(0);
     if (path.isEmpty())
         return;
     auto source = doc.original();
@@ -232,9 +284,9 @@ void EditorWindow::saveProject() {
         auto error = w->result();
         w->deleteLater();
         if (!error.isEmpty())
-            QMessageBox::warning(this, "保存工程失败", error);
+            QMessageBox::warning(this, "保存可编辑副本失败", error);
         else
-            statusBar()->showMessage("工程已保存", 4000);
+            statusBar()->showMessage("已保存可编辑副本", 4000);
     });
     w->setFuture(QtConcurrent::run([source, state, path] {
         Document d(source);
@@ -247,23 +299,10 @@ void EditorWindow::saveProject() {
 bool EditorWindow::loadProject(QString path) {
     QString error;
     if (!doc.loadProject(path, error)) {
-        QMessageBox::warning(this, "打开工程失败", error);
+        QMessageBox::warning(this, "打开可编辑副本失败", error);
         return false;
     }
     return true;
-}
-void EditorWindow::exportText() {
-    TextLayout text;
-    text.setLines(doc.state().ocr);
-    if (text.all().isEmpty())
-        return;
-    auto path = QFileDialog::getSaveFileName(this, "导出 OCR 文字", {}, "TXT (*.txt);;Markdown (*.md)");
-    if (path.isEmpty())
-        return;
-    QSaveFile file(path);
-    auto bytes = text.all().toUtf8();
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-        QMessageBox::warning(this, "导出失败", "无法保存文字文件");
 }
 void EditorWindow::sensitive() {
     if (doc.state().ocr.isEmpty()) {

@@ -1,8 +1,53 @@
 #include "SecretStore.h"
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <wincred.h>
+#include <memory>
+#else
 #include <QProcess>
 #include <QStandardPaths>
+#endif
 
 namespace SnapLing::SecretStore {
+#ifdef Q_OS_WIN
+namespace {
+std::wstring targetName(const QString &name) {
+    return ("SnapLing/" + name).toStdWString();
+}
+}
+bool available() { return true; }
+QString load(const QString &name) {
+    PCREDENTIALW raw = nullptr;
+    if (!CredReadW(targetName(name).c_str(), CRED_TYPE_GENERIC, 0, &raw))
+        return {};
+    std::unique_ptr<CREDENTIALW, decltype(&CredFree)> credential(raw, CredFree);
+    return QString::fromUtf8(reinterpret_cast<const char *>(credential->CredentialBlob),
+                             credential->CredentialBlobSize);
+}
+bool store(const QString &name, const QString &secret, QString *error) {
+    if (error)
+        error->clear();
+    if (secret.isEmpty())
+        return remove(name);
+    auto target = targetName(name);
+    auto bytes = secret.toUtf8();
+    CREDENTIALW credential{};
+    credential.Type = CRED_TYPE_GENERIC;
+    credential.TargetName = target.data();
+    credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    credential.CredentialBlob = reinterpret_cast<LPBYTE>(bytes.data());
+    credential.CredentialBlobSize = static_cast<DWORD>(bytes.size());
+    const bool saved = CredWriteW(&credential, 0);
+    const auto code = saved ? ERROR_SUCCESS : GetLastError();
+    SecureZeroMemory(bytes.data(), bytes.size());
+    if (!saved && error)
+        *error = QString("Windows 凭据管理器保存失败（%1），请检查当前登录账户。").arg(code);
+    return saved;
+}
+bool remove(const QString &name) {
+    return CredDeleteW(targetName(name).c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND;
+}
+#else
 namespace {
 QString executable() {
     return QStandardPaths::findExecutable("secret-tool");
@@ -54,19 +99,6 @@ bool available() {
     return !executable().isEmpty();
 }
 
-QString baiduTranslationCredential(const QString &appId) {
-    const auto id = appId.trimmed();
-    return id.isEmpty() ? QStringLiteral("baidu-general-secret") : "baidu-general-secret:" + id;
-}
-
-QString loadBaiduTranslationSecret(const QString &appId) {
-    auto secret = load(baiduTranslationCredential(appId));
-    // Earlier versions stored one global Baidu credential. Saving again binds it to the AppID.
-    if (secret.isEmpty() && !appId.trimmed().isEmpty())
-        secret = load(baiduTranslationCredential());
-    return secret;
-}
-
 QString load(const QString &name) {
     QStringList arguments{"lookup"};
     arguments << attributes(name);
@@ -90,5 +122,17 @@ bool remove(const QString &name) {
     QStringList arguments{"clear"};
     arguments << attributes(name);
     return run(arguments, {});
+}
+#endif
+
+QString baiduTranslationCredential(const QString &appId) {
+    const auto id = appId.trimmed();
+    return id.isEmpty() ? QStringLiteral("baidu-general-secret") : "baidu-general-secret:" + id;
+}
+
+QString loadBaiduTranslationSecret(const QString &appId) {
+    if (appId.trimmed().isEmpty())
+        return {};
+    return load(baiduTranslationCredential(appId));
 }
 } // namespace SnapLing::SecretStore
