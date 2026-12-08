@@ -56,7 +56,7 @@ class Canvas final : public QWidget {
     QPointF sourcePoint(QPointF p) const;
     void rebuild();
     void changeStyle(std::function<void(Annotation &)> edit);
-    int annotationAt(QPointF point) const;
+    int annotationAt(QPointF point, bool pickUnselected = false) const;
     int handleAt(QPointF point) const;
     qreal viewScale() const;
     void updateObjectDrag(QPointF point);

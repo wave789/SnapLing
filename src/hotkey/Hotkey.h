@@ -10,6 +10,8 @@ class IHotkeyBackend : public QObject {
     using QObject::QObject;
     virtual void bind(const QKeySequence &key) = 0;
     virtual void unbind() = 0;
+    /** @brief 在下次绑定时优先使用支持菜单的 GNOME 扩展。 */
+    virtual void preferGnomeShortcut() {}
   signals:
     void activationTokenAvailable(QString token);
     void activated();

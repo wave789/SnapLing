@@ -1,6 +1,7 @@
 #include "Canvas.h"
 #include <QApplication>
 #include <QClipboard>
+#include <QFocusEvent>
 #include <QKeyEvent>
 #include <QLineF>
 #include <QMouseEvent>
@@ -8,6 +9,7 @@
 #include <QTextBoundaryFinder>
 #include <QWheelEvent>
 #include <QTextEdit>
+#include <algorithm>
 namespace SnapLing {
 namespace {
 // 矩形类标注提供四个角点，直线和箭头沿原方向提供两个端点。
@@ -21,6 +23,14 @@ QPolygonF handles(const Annotation &a) {
         return {r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft()};
     }
     return {};
+}
+/**
+ * @brief 区分单击创建的工具和拖动绘制的工具。
+ * @param tool 当前画布工具。
+ * @return 文字和序号工具返回 true，其余工具返回 false。
+ */
+bool placesAnnotationOnClick(Tool tool) {
+    return tool == Tool::Text || tool == Tool::Number;
 }
 }
 Canvas::Canvas(Document *d, QWidget *p) : QWidget(p), document(d) {
@@ -142,13 +152,33 @@ void Canvas::resizeEvent(QResizeEvent *e) {
     QWidget::resizeEvent(e);
     emit zoomChanged(zoomPercent());
 }
-int Canvas::annotationAt(QPointF point) const {
+/**
+ * @brief 查找指定位置可选择或拖动的标注。
+ * @param point 原图像素坐标，调用方负责映射画布坐标。
+ * @param pickUnselected 即时绘图时是否也命中未选中的标注。
+ * @return 命中的标注索引，未命中时返回 -1。
+ */
+int Canvas::annotationAt(QPointF point, bool pickUnselected) const {
     const auto &annotations = document->state().annotations;
     const auto tolerance = 4 / viewScale();
+    const auto imageSize = document->original().size();
+    const bool quickDrawing = overlayMode && activeTool != Tool::Select;
+    // 拖画工具只拖动已选标注，允许在未选中的标注上起笔。
+    if (quickDrawing && !pickUnselected) {
+        if (selected >= 0 && selected < annotations.size() &&
+            annotations[selected].hit(point, imageSize, tolerance, true))
+            return selected;
+        return -1;
+    }
+    // 文字和序号只直接命中同类标注，便于在形状内添加标签。
+    const bool sameToolOnly = quickDrawing && placesAnnotationOnClick(activeTool);
     for (int i = annotations.size() - 1; i >= 0; --i) {
         const auto &a = annotations[i];
-        const bool interior = activeTool == Tool::Select || (!overlayMode && activeTool == a.tool);
-        if (a.hit(point, document->original().size(), tolerance, interior))
+        if (sameToolOnly && a.tool != activeTool)
+            continue;
+        const bool interior = overlayMode || activeTool == Tool::Select ||
+                              activeTool == a.tool;
+        if (a.hit(point, imageSize, tolerance, interior))
             return i;
     }
     return -1;
@@ -261,9 +291,18 @@ void Canvas::paintEvent(QPaintEvent *) {
             Document::paintAnnotation(p, document->original(), pending);
     }
 }
+/**
+ * @brief 根据当前工具开始绘制、调整标注或选择文字。
+ * @param e Qt 传入的鼠标按下事件，位置相对于画布。
+ * @details 先命中手柄，再判断标注本体。点出文框时先完成当前文字输入。
+ */
 void Canvas::mousePressEvent(QMouseEvent *e) {
     if (e->button() != Qt::LeftButton)
         return;
+    const bool finishingQuickText =
+        overlayMode && activeTool == Tool::Text && textEditor;
+    if (finishingQuickText)
+        finishTextEdit(true);
     setFocus();
     anchor = sourcePoint(e->position());
     if (!document->state().crop.contains(anchor.toPoint())) {
@@ -287,18 +326,22 @@ void Canvas::mousePressEvent(QMouseEvent *e) {
         update();
         return;
     }
-    // 快速编辑保留连续绘制。高级编辑中点回笔迹即可调整，Alt 可叠画新标注。
-    const bool pick = activeTool == Tool::Select ||
-                      (!overlayMode && activeTool != Tool::Crop && !(e->modifiers() & Qt::AltModifier));
+    const bool alt = e->modifiers().testFlag(Qt::AltModifier);
+    const bool clickPlacement = placesAnnotationOnClick(activeTool);
+    const bool pick = activeTool == Tool::Select || (activeTool != Tool::Crop && !alt);
     handle = pick ? handleAt(anchor) : -1;
-    const auto hit = handle >= 0 ? selected : (pick ? annotationAt(anchor) : -1);
+    const auto hit = handle >= 0 ? selected
+                                 : (pick ? annotationAt(anchor, clickPlacement) : -1);
+    // 单击空白可结束一次调整，避免同时放置新的文字或序号。
+    const bool dismissSelection =
+        overlayMode && clickPlacement && selected >= 0 && !alt;
     selectAnnotation(hit);
     if (hit >= 0) {
         editingObject = dragging = true;
         pending = document->state().annotations[hit];
         return;
     }
-    if (activeTool == Tool::Select)
+    if (activeTool == Tool::Select || finishingQuickText || dismissSelection)
         return;
     pending = currentStyle();
     pending.points = {anchor};
@@ -319,6 +362,10 @@ void Canvas::mousePressEvent(QMouseEvent *e) {
     dragging = true;
     update();
 }
+/**
+ * @brief 更新绘制、拖动或文字选择的预览，并提示可拖动的标注。
+ * @param e Qt 传入的鼠标移动事件，位置相对于画布。
+ */
 void Canvas::mouseMoveEvent(QMouseEvent *e) {
     auto point = sourcePoint(e->position());
     if (selecting) {
@@ -329,10 +376,12 @@ void Canvas::mouseMoveEvent(QMouseEvent *e) {
     if (!dragging) {
         if (activeTool == Tool::Ocr)
             setCursor(textLayout.hit(point).valid() ? Qt::IBeamCursor : Qt::ArrowCursor);
-        else if (!overlayMode && activeTool != Tool::Crop && activeTool != Tool::Picker) {
+        else if (activeTool != Tool::Crop && activeTool != Tool::Picker) {
+            const bool clickPlacement = placesAnnotationOnClick(activeTool);
             if (handleAt(point) >= 0)
                 setCursor(Qt::CrossCursor);
-            else if (!(e->modifiers() & Qt::AltModifier) && annotationAt(point) >= 0)
+            else if (!(e->modifiers() & Qt::AltModifier) &&
+                     annotationAt(point, clickPlacement) >= 0)
                 setCursor(Qt::SizeAllCursor);
             else
                 setCursor(activeTool == Tool::Select ? Qt::ArrowCursor : Qt::CrossCursor);
@@ -347,6 +396,11 @@ void Canvas::mouseMoveEvent(QMouseEvent *e) {
         pending.points.last() = point;
     update();
 }
+/**
+ * @brief 在左键释放时提交绘制或调整，或选中单击位置的标注。
+ * @param e Qt 传入的鼠标释放事件，位置相对于画布。
+ * @details 即时编辑按系统拖动距离区分单击和绘制。
+ */
 void Canvas::mouseReleaseEvent(QMouseEvent *e) {
     if (e->button() != Qt::LeftButton)
         return;
@@ -372,6 +426,18 @@ void Canvas::mouseReleaseEvent(QMouseEvent *e) {
             pending.points << end;
         else
             pending.points.last() = end;
+        if (overlayMode && !e->modifiers().testFlag(Qt::AltModifier)) {
+            // 自由笔迹可能回到起点，必须检查中途取样才能区分单击。
+            const auto threshold = QApplication::startDragDistance() / viewScale();
+            const bool moved = std::ranges::any_of(
+                pending.points, [this, threshold](QPointF point) {
+                    return QLineF(anchor, point).length() >= threshold;
+                });
+            if (!moved) {
+                selectAnnotation(annotationAt(anchor, true));
+                return;
+            }
+        }
         if (pending.points.boundingRect().size() != QSizeF(0, 0)) {
             auto a = pending;
             document->change([a](auto &s) { s.annotations << a; });
@@ -500,6 +566,12 @@ void Canvas::finishTextEdit(bool commit) {
         document->change([this](auto &state) { state.annotations << textDraft; });
     }
 }
+/**
+ * @brief 管理内嵌文字编辑器的焦点和快捷键。
+ * @param object Qt 传入的事件目标。
+ * @param event Qt 传入的事件，按类型检查焦点原因或快捷键。
+ * @return 事件已处理并应拦截时返回 true，否则交给常规事件处理。
+ */
 bool Canvas::eventFilter(QObject *object, QEvent *event) {
     if (object == textEditor) {
         if (event->type() == QEvent::ShortcutOverride) {
@@ -513,6 +585,12 @@ bool Canvas::eventFilter(QObject *object, QEvent *event) {
             }
         }
         if (event->type() == QEvent::FocusOut) {
+            const auto *focus = static_cast<QFocusEvent *>(event);
+            // Qt 在派发按下事件前转移焦点，交给画布提交这次点击。
+            if (overlayMode && focus->reason() == Qt::MouseFocusReason &&
+                QApplication::focusWidget() == this &&
+                QApplication::mouseButtons().testFlag(Qt::LeftButton))
+                return false;
             finishTextEdit(true);
             return false;
         }

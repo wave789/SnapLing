@@ -5,7 +5,8 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {freezeMonitor, snapshotActor, snapshotAt} from './desktopSnapshot.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {freezeDesktop, snapshotActor, snapshotAt} from './desktopSnapshot.js';
 
 const DRAG_DISTANCE = 4;
 const SHADE = 'background-color: rgba(0, 0, 0, 0.45);';
@@ -36,6 +37,30 @@ function sameArea(a, b) {
         a.width === b.width && a.height === b.height);
 }
 
+/**
+ * 移除框选层并归还输入，在这期间保留原来的系统菜单。
+ * @param {object} selection 当前框选操作或等待交接的预览。
+ */
+function closeSelector(selection) {
+    const menus = PopupMenu.PopupMenuManager.prototype;
+    const changeMenu = menus._changeMenu;
+    const preservePopup = selection.preservePopup && typeof changeMenu === 'function';
+    // 移除覆盖层会同步分派指针进入事件，菜单管理器会误以为用户移动到了其他菜单。
+    // 只在归还期间暂停自动切换，实际的下一次指针移动仍按 GNOME 原逻辑处理。
+    if (preservePopup)
+        menus._changeMenu = () => {};
+    try {
+        if (selection.grab)
+            Main.popModal(selection.grab);
+        if (selection.displayCursorChanged)
+            global.display.set_cursor(Meta.Cursor.DEFAULT);
+        selection.overlay?.destroy();
+    } finally {
+        if (preservePopup)
+            menus._changeMenu = changeMenu;
+    }
+}
+
 export class RegionSelector {
     constructor(ownerPid = null, prepareMonitor = null, cancelled = null) {
         this._ownerPid = ownerPid;
@@ -57,14 +82,12 @@ export class RegionSelector {
         });
     }
 
+    /** 结束当前框选或交接预览，并归还尚未释放的输入抓取。 */
     cancel() {
         if (this._operation)
             this._finish(this._operation, null);
-        if (this._preview?.grab)
-            Main.popModal(this._preview.grab);
-        if (this._preview?.displayCursorChanged)
-            global.display.set_cursor(Meta.Cursor.DEFAULT);
-        this._preview?.overlay.destroy();
+        if (this._preview)
+            closeSelector(this._preview);
         this._preview = null;
     }
 
@@ -85,83 +108,29 @@ export class RegionSelector {
         return backdrop;
     }
 
+    /**
+     * 冻结各屏后才接管输入，保留失去焦点时可能关闭的菜单。
+     * @param {object} operation 当前框选操作，同时记录屏幕和冻结画面。
+     */
     async _freeze(operation) {
         try {
             operation.monitors = Main.layoutManager.monitors.map(({x, y, width, height}) => ({x, y, width, height}));
             if (operation.monitors.length === 0)
                 throw new Error('No monitor is available for SnapLing selection');
-            operation.startedAt = GLib.get_monotonic_time();
-            operation.snapshots = [];
-            operation.hasSnapshot = false;
-            // Qt hide() and the compositor's fade-out are asynchronous. Mask every actor
-            // owned by the caller before painting the frozen desktop so neither a stale
-            // surface nor a semi-transparent closing window becomes part of the snapshot.
+            const startedAt = GLib.get_monotonic_time();
+            // Qt 窗口隐藏可能仍在过渡，先遮掉请求进程的窗口以免截入画面。
             operation.hiddenActors = this._hideOwnerActors();
-            this._show(operation);
-
-            // The transparent selector and input grab are visible before the first
-            // expensive compositor texture is read. Capture the pointer monitor first,
-            // then freeze the other outputs one by one so three screens do not serialize
-            // into one long blank interval.
-            await this._delay(16);
+            operation.snapshots = await freezeDesktop(operation.monitors);
             if (this._operation !== operation || operation.cancelled)
                 return;
-            const [pointerX, pointerY] = global.get_pointer();
-            const primary = monitorAt(operation.monitors, pointerX, pointerY) ?? operation.monitors[0];
-            const ordered = [primary, ...operation.monitors.filter(monitor => monitor !== primary)];
-            for (let index = 0; index < ordered.length; ++index) {
-                if (this._operation !== operation || operation.cancelled)
-                    return;
-                operation.hiddenActors.push(...this._hideOwnerActors());
-                // After the first output is visible its shades are part of the stage.
-                // Temporarily remove the selector before freezing later outputs so the
-                // dark selection mask is not baked into their frozen textures.
-                const captureLayers = [operation.snapshotLayer, operation.dim,
-                    operation.selectionPatch, operation.border, ...operation.handles];
-                const visibleLayers = index > 0 ? captureLayers.filter(actor => actor.visible) : [];
-                for (const actor of visibleLayers)
-                    actor.hide();
-                let snapshots;
-                try {
-                    snapshots = await freezeMonitor(ordered[index]);
-                } finally {
-                    if (this._operation === operation && !operation.cancelled)
-                        for (const actor of visibleLayers)
-                            actor.show();
-                }
-                if (this._operation !== operation || operation.cancelled)
-                    return;
-                for (const snapshot of snapshots) {
-                    operation.snapshots.push(snapshot);
-                    operation.snapshotLayer.add_child(snapshotActor(snapshot));
-                }
-                operation.hasSnapshot = true;
-                operation.paintedArea = undefined;
-                const [x, y] = global.get_pointer();
-                this._paint(operation, monitorAt(operation.monitors, x, y));
-                this._applyPendingSelection(operation);
-                if (index === 0) {
-                    const elapsedMs = (GLib.get_monotonic_time() - operation.startedAt) / 1000;
-                    console.log(`SnapLing frozen pointer monitor in ${elapsedMs.toFixed(1)} ms`);
-                }
-                if (this._operation !== operation ||
-                    operation.monitors.every(monitor => snapshotAt(operation.snapshots, monitor)))
-                    break;
-                if (index + 1 < ordered.length)
-                    await this._delay(0);
-            }
+            this._show(operation);
+            const [x, y] = global.get_pointer();
+            this._paint(operation, monitorAt(operation.monitors, x, y));
+            const elapsedMs = (GLib.get_monotonic_time() - startedAt) / 1000;
+            console.log(`SnapLing frozen desktop in ${elapsedMs.toFixed(1)} ms`);
         } catch (error) {
             this._finish(operation, null, error);
         }
-    }
-
-    _delay(milliseconds) {
-        return new Promise(resolve => {
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, milliseconds, () => {
-                resolve();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
     }
 
     _hideOwnerActors() {
@@ -192,6 +161,10 @@ export class RegionSelector {
         operation.hiddenActors = [];
     }
 
+    /**
+     * 显示冻结画面并在现有 GNOME 菜单抓取之上接收框选事件。
+     * @param {object} operation 已取得冻结画面的当前操作。
+     */
     _show(operation) {
         if (Main.screenshotUI.visible)
             throw new Error('The desktop is not available for SnapLing selection');
@@ -208,6 +181,8 @@ export class RegionSelector {
             height: global.stage.height,
         });
         overlay.add_child(operation.snapshotLayer);
+        for (const snapshot of operation.snapshots)
+            operation.snapshotLayer.add_child(snapshotActor(snapshot));
 
         operation.dim = new St.Widget({style: SHADE});
         operation.dim.set_size(global.stage.width, global.stage.height);
@@ -223,12 +198,11 @@ export class RegionSelector {
 
         overlay.connect('captured-event', (_actor, event) => this._event(operation, event));
 
-        // The screenshot is already in a compositor texture. Dismiss desktop popups
-        // before grabbing input so their grabs cannot interfere with the selection.
-        Main.layoutManager.emit('system-modal-opened');
+        // 嵌套抓取允许菜单在框选和取消期间保持展开。
         const group = Main.layoutManager.screenshotUIGroup;
         group.get_parent().set_child_above_sibling(group, null);
         group.add_child(overlay);
+        operation.preservePopup = Main.actionMode === Shell.ActionMode.POPUP;
         operation.grab = Main.pushModal(overlay, {actionMode: Shell.ActionMode.POPUP});
         if (operation.grab.get_seat_state && operation.grab.get_seat_state() !== Clutter.GrabState.ALL)
             throw new Error('GNOME could not grab input for SnapLing selection');
@@ -241,10 +215,13 @@ export class RegionSelector {
         }
     }
 
+    /**
+     * 在冻结画面上绘制选区，并为当前输出预取交接图像。
+     * @param {object} operation 当前框选操作。
+     * @param {?object} area 舞台坐标中的选区，空值会清除高亮。
+     */
     _paint(operation, area) {
         if (sameArea(operation.paintedArea, area))
-            return;
-        if (!operation.hasSnapshot)
             return;
         operation.paintedArea = area;
         const {width, height} = operation.overlay;
@@ -303,27 +280,40 @@ export class RegionSelector {
         });
     }
 
+    /**
+     * 在框选层内处理指针和取消事件，避免点击穿透到底下的菜单。
+     * @param {object} operation 当前框选操作。
+     * @param {Clutter.Event} event GNOME 传入的输入事件。
+     * @returns {boolean} 是否停止传播事件。
+     */
     _event(operation, event) {
+        const type = event.type();
+        const escape = (type === Clutter.EventType.KEY_PRESS ||
+            type === Clutter.EventType.KEY_RELEASE) && event.get_key_symbol() === Clutter.KEY_Escape;
+        const secondary = (type === Clutter.EventType.BUTTON_PRESS ||
+            type === Clutter.EventType.BUTTON_RELEASE) && event.get_button() === Clutter.BUTTON_SECONDARY;
+        if (escape || secondary) {
+            // 吞掉完整的取消手势，再归还抓取，避免 Esc 或右键传给底下的菜单。
+            if (type === Clutter.EventType.KEY_RELEASE || type === Clutter.EventType.BUTTON_RELEASE) {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    if (this._operation === operation)
+                        this._finish(operation, null);
+                    else if (this._preview?.overlay === operation.overlay)
+                        this._cancelled?.();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            return Clutter.EVENT_STOP;
+        }
         if (operation.cancelled) {
-            if ((event.type() === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) ||
-                (event.type() === Clutter.EventType.BUTTON_PRESS && event.get_button() === Clutter.BUTTON_SECONDARY))
-                this._cancelled?.();
-            return event.type() === Clutter.EventType.ENTER || event.type() === Clutter.EventType.LEAVE
+            return type === Clutter.EventType.ENTER || type === Clutter.EventType.LEAVE
                 ? Clutter.EVENT_PROPAGATE : Clutter.EVENT_STOP;
         }
-        switch (event.type()) {
+        switch (type) {
         case Clutter.EventType.ENTER:
         case Clutter.EventType.LEAVE:
             return Clutter.EVENT_PROPAGATE;
-        case Clutter.EventType.KEY_PRESS:
-            if (event.get_key_symbol() === Clutter.KEY_Escape)
-                this._finish(operation, null);
-            break;
         case Clutter.EventType.BUTTON_PRESS: {
-            if (event.get_button() === Clutter.BUTTON_SECONDARY) {
-                this._finish(operation, null);
-                break;
-            }
             if (event.get_button() !== Clutter.BUTTON_PRIMARY || operation.start)
                 break;
             const [x, y] = event.get_coords();
@@ -334,8 +324,7 @@ export class RegionSelector {
         }
         case Clutter.EventType.MOTION: {
             const [x, y] = event.get_coords();
-            if (!operation.pendingSelection)
-                this._queuePaint(operation, this._areaAt(operation, x, y));
+            this._queuePaint(operation, this._areaAt(operation, x, y));
             break;
         }
         case Clutter.EventType.BUTTON_RELEASE: {
@@ -344,12 +333,10 @@ export class RegionSelector {
             const [x, y] = event.get_coords();
             const area = this._areaAt(operation, x, y);
             const snapshot = snapshotAt(operation.snapshots, operation.monitor);
-            this._paint(operation, area);
-            this._paintFinalSelection(operation, area);
             if (snapshot)
                 this._finish(operation, {snapshot, area, monitor: operation.monitor});
             else
-                operation.pendingSelection = {area, monitor: operation.monitor};
+                this._finish(operation, null, new Error('Selected monitor is unavailable'));
             break;
         }
         }
@@ -364,18 +351,12 @@ export class RegionSelector {
         return operation.dragged ? dragArea(monitor, start, x, y) : monitor;
     }
 
-    _applyPendingSelection(operation) {
-        const pending = operation.pendingSelection;
-        if (!pending)
-            return;
-        const snapshot = snapshotAt(operation.snapshots, pending.monitor);
-        if (!snapshot)
-            return;
-        operation.pendingSelection = null;
-        this._paint(operation, pending.area);
-        this._finish(operation, {snapshot, area: pending.area, monitor: pending.monitor});
-    }
-
+    /**
+     * 结束当前框选，成功时保留预览直到编辑器接管。
+     * @param {object} operation 被结束的框选操作。
+     * @param {?object} result 有效选区和对应的快照，取消时为空。
+     * @param {?Error} error 截图失败时用来拒绝框选请求。
+     */
     _finish(operation, result, error = null) {
         if (this._operation !== operation)
             return;
@@ -389,15 +370,12 @@ export class RegionSelector {
         }
         if (operation.paintLater)
             global.compositor.get_laters().remove(operation.paintLater);
-        if (operation.grab && !result)
-            Main.popModal(operation.grab);
-        if (operation.displayCursorChanged && !result)
-            global.display.set_cursor(Meta.Cursor.DEFAULT);
         if (result) {
             this._preview = {overlay: operation.overlay, snapshot: result.snapshot,
-                grab: operation.grab, displayCursorChanged: operation.displayCursorChanged};
+                grab: operation.grab, preservePopup: operation.preservePopup,
+                displayCursorChanged: operation.displayCursorChanged};
         } else {
-            operation.overlay?.destroy();
+            closeSelector(operation);
         }
         if (error)
             operation.reject(error);

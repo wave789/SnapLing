@@ -213,6 +213,163 @@ class TestQuickEdit : public QObject {
         click("重做");
         QCOMPARE(document.state().annotations.size(), 2);
     }
+    /**
+     * @brief 验证点空白再点回矩形后，可在原工具下移动和缩放。
+     * @details 嵌套的矩形同时验证连续绘制、命中顺序和撤销记录。
+     */
+    void adjustRectangleWithoutSwitchingTools() {
+        capture();
+        QVERIFY(overlay && overlay->canvasWidget());
+        auto *canvas = overlay->canvasWidget();
+        auto &document = overlay->session()->document;
+        const auto imageToCanvas = canvas->sourceToWidget();
+        const auto canvasToImage = imageToCanvas.inverted();
+        const auto drag = [canvas](QPoint from, QPoint to) {
+            QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, from);
+            QTest::mouseMove(canvas, to, 20);
+            QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, to);
+        };
+
+        draw("矩形", {100, 80}, {440, 320});
+        QCOMPARE(document.state().annotations.size(), 1);
+        const auto first = document.state().annotations.first().points;
+        drag(imageToCanvas.map(QPointF(160, 130)).toPoint(),
+             imageToCanvas.map(QPointF(300, 245)).toPoint());
+        QCOMPARE(document.state().annotations.size(), 2);
+        const auto second = document.state().annotations.last().points.boundingRect();
+
+        // 先点空白，再点嵌套区域，确认选到上层矩形。
+        QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier,
+                          imageToCanvas.map(QPointF(520, 120)).toPoint());
+        QVERIFY(canvas->currentStyle().points.isEmpty());
+        const auto center = imageToCanvas.map(second.center()).toPoint();
+        QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, center);
+        QCOMPARE(canvas->tool(), Tool::Rectangle);
+        QCOMPARE(canvas->currentStyle().points.boundingRect(), second);
+        QCOMPARE(document.state().annotations.size(), 2);
+        const auto translated = center + QPoint(20, 12);
+        drag(center, translated);
+        const auto moved = second.translated(canvasToImage.map(QPointF(translated)) -
+                                             canvasToImage.map(QPointF(center)));
+        QCOMPARE(document.state().annotations.last().points.boundingRect(), moved);
+
+        const auto corner = imageToCanvas.map(moved.bottomRight()).toPoint();
+        const auto stretched = corner + QPoint(15, 10);
+        drag(corner, stretched);
+        const auto resizeOffset = canvasToImage.map(QPointF(stretched)) -
+                                  canvasToImage.map(QPointF(corner));
+        auto resized = moved;
+        resized.setBottomRight(moved.bottomRight() + resizeOffset);
+        QCOMPARE(document.state().annotations.last().points.boundingRect(), resized);
+        QCOMPARE(document.state().annotations.first().points, first);
+        QCOMPARE(document.state().annotations.size(), 2);
+
+        document.undo();
+        QCOMPARE(document.state().annotations.last().points.boundingRect(), moved);
+        document.undo();
+        QCOMPARE(document.state().annotations.last().points.boundingRect(), second);
+        document.undo();
+        QCOMPARE(document.state().annotations.size(), 1);
+    }
+    /**
+     * @brief 列出拖画和点击放置的标注，覆盖不同命中区域与手柄类型。
+     */
+    void adjustOtherAnnotations_data() {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<Tool>("tool");
+        QTest::addColumn<bool>("hasHandle");
+        QTest::newRow("ellipse") << QString("椭圆") << Tool::Ellipse << true;
+        QTest::newRow("line") << QString("直线") << Tool::Line << true;
+        QTest::newRow("arrow") << QString("箭头") << Tool::Arrow << true;
+        QTest::newRow("pen") << QString("画笔") << Tool::Pen << false;
+        QTest::newRow("highlighter") << QString("荧光") << Tool::Highlighter << false;
+        QTest::newRow("mosaic") << QString("马赛克") << Tool::Mosaic << true;
+        QTest::newRow("text") << QString("文字") << Tool::Text << false;
+        QTest::newRow("number") << QString("序号") << Tool::Number << false;
+    }
+    /**
+     * @brief 验证使用原工具重新选中、移动标注，并调整可拖动的手柄。
+     * @details 文字点空白提交。序号连续放置后仍可选中前一个序号调整。
+     */
+    void adjustOtherAnnotations() {
+        QFETCH(QString, name);
+        QFETCH(Tool, tool);
+        QFETCH(bool, hasHandle);
+        capture();
+        QVERIFY(overlay && overlay->canvasWidget());
+        auto *canvas = overlay->canvasWidget();
+        auto &document = overlay->session()->document;
+        const auto imageToCanvas = canvas->sourceToWidget();
+        const auto canvasToImage = imageToCanvas.inverted();
+        const QPointF start(140, 100), end(340, 220);
+        const auto blank = imageToCanvas.map(QPointF(520, 120)).toPoint();
+        const auto clickAt = [canvas](QPoint point) {
+            QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, point);
+        };
+        const auto drag = [canvas, canvasToImage](QPoint from, QPoint to) {
+            QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, from);
+            QTest::mouseMove(canvas, to, 20);
+            QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, to);
+            return canvasToImage.map(QPointF(to)) - canvasToImage.map(QPointF(from));
+        };
+
+        if (tool == Tool::Text || tool == Tool::Number) {
+            click(name);
+            clickAt(imageToCanvas.map(start).toPoint());
+            if (tool == Tool::Text) {
+                auto *input = canvas->findChild<QTextEdit *>("annotationTextInput");
+                QVERIFY(input && canvas->isEditingText());
+                input->setPlainText("测试文字");
+            }
+        } else if (tool == Tool::Pen) {
+            // 即使画笔回到起点，期间的笔迹也应完整保留。
+            click(name);
+            const auto startPoint = imageToCanvas.map(start).toPoint();
+            QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, startPoint);
+            QTest::mouseMove(canvas, imageToCanvas.map(end).toPoint(), 20);
+            QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, startPoint);
+        } else {
+            draw(name, start, end);
+        }
+        clickAt(blank);
+        QVERIFY(!canvas->isEditingText());
+        const int count = tool == Tool::Number ? 2 : 1;
+        QCOMPARE(document.state().annotations.size(), count);
+        const auto original = document.state().annotations.first();
+        QCOMPARE(original.tool, tool);
+
+        const auto body = tool == Tool::Line || tool == Tool::Arrow
+                              ? (original.points.first() + original.points.last()) / 2
+                              : original.bounds(document.original().size()).center();
+        const auto from = imageToCanvas.map(body).toPoint();
+        clickAt(from);
+        QCOMPARE(canvas->tool(), tool);
+        QCOMPARE(canvas->currentStyle().points, original.points);
+        const auto to = from + QPoint(25, 16);
+        const auto moved = original.points.translated(drag(from, to));
+        QCOMPARE(document.state().annotations.first().points, moved);
+        QCOMPARE(document.state().annotations.size(), count);
+
+        if (hasHandle) {
+            const auto handle = imageToCanvas.map(moved.last()).toPoint();
+            auto resized = moved;
+            resized.last() += drag(handle, handle + QPoint(16, 12));
+            QCOMPARE(document.state().annotations.first().points, resized);
+        } else if (tool == Tool::Text) {
+            QTest::mouseDClick(canvas, Qt::LeftButton, Qt::NoModifier, to);
+            auto *input = qobject_cast<QTextEdit *>(QApplication::focusWidget());
+            QVERIFY(input && canvas->isEditingText());
+            input->setPlainText("重新编辑");
+            QTest::keyClick(input, Qt::Key_Return, Qt::ControlModifier);
+            QCOMPARE(document.state().annotations.first().text, QString("重新编辑"));
+        } else if (tool == Tool::Number) {
+            QCOMPARE(document.state().annotations.first().text, QString("1"));
+            QCOMPARE(document.state().annotations.last().text, QString("2"));
+            clickAt(imageToCanvas.map(QPointF(520, 260)).toPoint());
+            QCOMPARE(document.state().annotations.size(), count);
+            QVERIFY(canvas->currentStyle().points.isEmpty());
+        }
+    }
     void releaseWithoutMoveEvent() {
         capture(QRect(15, 15, 765, 475), false);
         QVERIFY(overlay);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SnapLing VERSION 0.5.5 LANGUAGES CXX)
+project(SnapLing VERSION 0.5.8 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -145,7 +145,8 @@ if(BUILD_TESTING)
    set(SNAPLING_XVFB_DISPLAY 221)
    foreach(SCALE IN ITEMS 1.5 2)
     add_test(NAME quick_edit_scale_${SCALE} COMMAND ${XVFB_RUN} -a -n ${SNAPLING_XVFB_DISPLAY} -e "${CMAKE_CURRENT_BINARY_DIR}/quick-edit-scale-${SCALE}-xvfb.log" -s "-screen 0 1920x1080x24" $<TARGET_FILE:snapling_quick_edit_test>
-     instantAnnotations nativeMouseRelease nativeClickWholeMonitor instantOcr advancedHandoff translatedPng iconToolbarAndTranslationToggle)
+     instantAnnotations adjustRectangleWithoutSwitchingTools adjustOtherAnnotations nativeMouseRelease
+     nativeClickWholeMonitor instantOcr advancedHandoff translatedPng iconToolbarAndTranslationToggle)
     set_tests_properties(quick_edit_scale_${SCALE} PROPERTIES ENVIRONMENT "TESSDATA_PREFIX=${PROJECT_SOURCE_DIR}/models/tessdata;QT_SCALE_FACTOR=${SCALE}")
     math(EXPR SNAPLING_XVFB_DISPLAY "${SNAPLING_XVFB_DISPLAY} + 1")
    endforeach()

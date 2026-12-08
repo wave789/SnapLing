@@ -50,6 +50,11 @@ static bool isGnomeSession() {
     return gnomeSessions.contains(session);
 }
 #endif
+/**
+ * @brief 初始化应用界面、截图后端和快捷键。
+ * @param p 可选的 Qt 父对象。
+ * @param captureBackend 可注入的截图后端，空值时使用当前平台的实现。
+ */
 Application::Application(QObject *p, std::unique_ptr<ICaptureBackend> captureBackend)
     : QObject(p), config(settings.provider()),
       backend(captureBackend ? std::move(captureBackend) : createCaptureBackend()),
@@ -273,10 +278,7 @@ Application::Application(QObject *p, std::unique_ptr<ICaptureBackend> captureBac
         tray.show();
     }
     applyTheme();
-    QTimer::singleShot(0, this, [this] {
-        bindHotkeys();
-        configureGnomeCaptureAcceleration();
-    });
+    QTimer::singleShot(0, this, &Application::configureGnomeCaptureAcceleration);
 }
 Application::~Application() {
     backend->cancel();
@@ -317,13 +319,18 @@ void Application::bindHotkeys() {
         extraHotkeys.push_back(std::move(h));
     }
 }
+/**
+ * @brief 查询 GNOME 扩展能力后注册快捷键，避免两个后端争抢同一个按键。
+ */
 void Application::configureGnomeCaptureAcceleration() {
 #ifndef Q_OS_WIN
     auto *wayland = qobject_cast<WaylandCapture *>(backend.get());
     const bool waylandSession = QGuiApplication::platformName().startsWith("wayland") ||
                                 qEnvironmentVariable("XDG_SESSION_TYPE") == "wayland";
-    if (!wayland || !waylandSession || !isGnomeSession())
+    if (!wayland || !waylandSession || !isGnomeSession()) {
+        bindHotkeys();
         return;
+    }
 
     auto inspect = std::make_shared<std::function<void(int)>>();
     *inspect = [this, wayland, inspect](int attempt) {
@@ -340,6 +347,7 @@ void Application::configureGnomeCaptureAcceleration() {
                       qPrintable(reply.isError() ? reply.error().name() : QStringLiteral("not_installed")));
                 if (!settings.contains("capture/waylandMethod"))
                     wayland->setMethod(WaylandCapture::Method::Screenshot);
+                bindHotkeys();
                 return;
             }
             const auto info = reply.value();
@@ -361,6 +369,10 @@ void Application::configureGnomeCaptureAcceleration() {
                             protocolWatcher->deleteLater();
                             if (!protocol.isError())
                                 wayland->setCompositorProtocol(int(protocol.value()));
+                            if (!protocol.isError() && protocol.value() >= 6 &&
+                                QGuiApplication::platformName().startsWith("wayland"))
+                                hotkey->preferGnomeShortcut();
+                            bindHotkeys();
                             const bool compositorMethod =
                                 settings.value("capture/waylandMethod", "compositor").toString() == "compositor";
                             const bool hidesOwnWindows =
@@ -375,6 +387,7 @@ void Application::configureGnomeCaptureAcceleration() {
                 qInfo("gnome_fast_capture=unsupported version=%d", version);
                 if (!settings.contains("capture/waylandMethod"))
                     wayland->setMethod(WaylandCapture::Method::Screenshot);
+                bindHotkeys();
                 return;
             }
             if (!enabled && attempt == 0) {
@@ -394,6 +407,7 @@ void Application::configureGnomeCaptureAcceleration() {
                                                                   : QStringLiteral("rejected")));
                                 if (!settings.contains("capture/waylandMethod"))
                                     wayland->setMethod(WaylandCapture::Method::Screenshot);
+                                bindHotkeys();
                                 return;
                             }
                             QTimer::singleShot(350, this, [inspect] { (*inspect)(1); });
@@ -408,9 +422,12 @@ void Application::configureGnomeCaptureAcceleration() {
                   info.value("state").toInt(), enabled, version);
             if (!settings.contains("capture/waylandMethod"))
                 wayland->setMethod(WaylandCapture::Method::Screenshot);
+            bindHotkeys();
         });
     };
     (*inspect)(0);
+#else
+    bindHotkeys();
 #endif
 }
 void Application::show() {

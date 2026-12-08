@@ -468,12 +468,20 @@ void WaylandCapture::prepareCompositorMonitor() {
         reader->setFuture(preparedPixels);
     });
 }
+/**
+ * @brief 通知合成器编辑器已准备好接管输入。
+ * @details 新扩展可在应用弹出菜单抢占焦点时按用户设置复制选区。
+ */
 void WaylandCapture::compositorEditorReady() {
     if (!awaitingEditorReady)
         return;
     const auto job = generation;
+    auto message = compositorCall(compositorProtocol >= 6 ? "EditorReadyWithClipboard"
+                                                         : "EditorReady");
+    if (compositorProtocol >= 6)
+        message << Settings().value("general/autoCopy", true).toBool();
     auto *call = new QDBusPendingCallWatcher(
-        QDBusConnection::sessionBus().asyncCall(compositorCall("EditorReady"), 2500), this);
+        QDBusConnection::sessionBus().asyncCall(message, 2500), this);
     connect(call, &QDBusPendingCallWatcher::finished, this, [this, call, job] {
         call->deleteLater();
         if (job == generation) {

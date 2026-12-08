@@ -15,6 +15,8 @@
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusObjectPath>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QUuid>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -172,18 +174,32 @@ QDBusArgument &operator<<(QDBusArgument &a, const Shortcut &s) {
 Q_DECLARE_METATYPE(SnapLing::Shortcut)
 Q_DECLARE_METATYPE(QList<SnapLing::Shortcut>)
 namespace SnapLing {
+namespace {
+constexpr auto gnomeService = "org.gnome.Shell";
+constexpr auto gnomePath = "/io/snapling/Screenshot";
+constexpr auto gnomeInterface = "io.snapling.Screenshot1";
+}
 class PortalHotkey final : public IHotkeyBackend {
     Q_OBJECT
     QString session;
     QPointer<PortalRequest> request;
     quint64 generation = 0;
     bool registered = false;
+    bool preferGnome = false, gnomeBinding = false;
+    uint gnomeAction = 0;
+    QString gnomeFallbackTrigger;
 
     void fail(QString message) {
         unbind();
         emit status(message + "。可在 GNOME 自定义快捷键中绑定截图命令，或点击“重新注册快捷键”。", false);
     }
-    static QString trigger(const QKeySequence &key) {
+    /**
+     * @brief 将 Qt 快捷键转换为后端使用的按键组合。
+     * @param key 只接受单组按键。
+     * @param gnome 为 true 时返回 GNOME 格式，否则返回 Portal 格式。
+     * @return 格式化后的按键，不支持时返回空字符串。
+     */
+    static QString trigger(const QKeySequence &key, bool gnome = false) {
         if (key.count() != 1)
             return {};
         const auto combination = key[0];
@@ -221,15 +237,16 @@ class PortalHotkey final : public IHotkeyBackend {
         }
         QStringList pieces;
         const auto modifiers = combination.keyboardModifiers();
-        if (modifiers & Qt::ControlModifier) pieces << "CTRL";
-        if (modifiers & Qt::AltModifier) pieces << "ALT";
-        if (modifiers & Qt::ShiftModifier) pieces << "SHIFT";
-        if (modifiers & Qt::MetaModifier) pieces << "LOGO";
+        if (modifiers & Qt::ControlModifier) pieces << (gnome ? "<Control>" : "CTRL");
+        if (modifiers & Qt::AltModifier) pieces << (gnome ? "<Alt>" : "ALT");
+        if (modifiers & Qt::ShiftModifier) pieces << (gnome ? "<Shift>" : "SHIFT");
+        if (modifiers & Qt::MetaModifier) pieces << (gnome ? "<Super>" : "LOGO");
         pieces << symbol;
-        return pieces.join('+');
+        return gnome ? pieces.join(QString()) : pieces.join('+');
     }
 
   public:
+    /** @brief 监听当前应用的 Portal 和 GNOME 快捷键通知。 */
     PortalHotkey() {
         qDBusRegisterMetaType<Shortcut>();
         qDBusRegisterMetaType<QList<Shortcut>>();
@@ -237,10 +254,27 @@ class PortalHotkey final : public IHotkeyBackend {
             "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.GlobalShortcuts", "Activated", this,
             SLOT(triggered(QDBusObjectPath, QString, qulonglong, QVariantMap)));
+        auto bus = QDBusConnection::sessionBus();
+        bus.connect(gnomeService, gnomePath, gnomeInterface,
+                    "ShortcutActivated", this, SLOT(gnomeTriggered(uint,QString)));
+        bus.connect(gnomeService, gnomePath, gnomeInterface,
+                    "ShortcutLost", this, SLOT(gnomeLost(uint)));
     }
     ~PortalHotkey() override { unbind(); }
+    /** @brief 下次绑定优先使用已确认支持菜单的合成器扩展。 */
+    void preferGnomeShortcut() override {
+        preferGnome = true;
+    }
+    /** @brief 使旧绑定结果失效，并释放占用的快捷键。 */
     void unbind() override {
         ++generation;
+        if (gnomeAction || gnomeBinding) {
+            gnomeAction = 0;
+            gnomeBinding = false;
+            const auto message = QDBusMessage::createMethodCall(
+                gnomeService, gnomePath, gnomeInterface, "UnregisterShortcut");
+            QDBusConnection::sessionBus().asyncCall(message);
+        }
         registered = false;
         if (request) {
             auto pending = request;
@@ -256,6 +290,10 @@ class PortalHotkey final : public IHotkeyBackend {
         session.clear();
         QDBusConnection::sessionBus().asyncCall(message);
     }
+    /**
+     * @brief 注册截图键，扩展无法绑定时回退到系统 Portal。
+     * @param key 空值表示禁用，否则必须是支持的单组按键。
+     */
     void bind(const QKeySequence &key) override {
         unbind();
         if (key.isEmpty()) {
@@ -267,8 +305,42 @@ class PortalHotkey final : public IHotkeyBackend {
             emit status("此快捷键不受支持，请使用单组按键组合", false);
             return;
         }
-        emit status("正在向系统注册快捷键… 请完成系统授权", false);
         const auto job = generation;
+        if (!preferGnome) {
+            bindPortal(preferred, job);
+            return;
+        }
+        gnomeFallbackTrigger = preferred;
+        gnomeBinding = true;
+        auto message = QDBusMessage::createMethodCall(
+            gnomeService, gnomePath, gnomeInterface, "RegisterShortcut");
+        message << trigger(key, true);
+        auto *watcher = new QDBusPendingCallWatcher(
+            QDBusConnection::sessionBus().asyncCall(message, 3000), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                [this, watcher, job, preferred] {
+                    const QDBusPendingReply<uint> reply = *watcher;
+                    watcher->deleteLater();
+                    if (job != generation)
+                        return;
+                    gnomeBinding = false;
+                    if (reply.isError() || reply.value() == 0) {
+                        bindPortal(preferred, job);
+                        return;
+                    }
+                    gnomeAction = reply.value();
+                    emit status("GNOME 截图快捷键已注册，菜单展开时可用", true);
+                });
+    }
+
+  private:
+    /**
+     * @brief 通过系统 Portal 注册普通全局快捷键。
+     * @param preferred 已验证的 Portal 按键组合。
+     * @param job 当前绑定代数，用于忽略重新绑定前的回复。
+     */
+    void bindPortal(const QString &preferred, quint64 job) {
+        emit status("正在向系统注册快捷键… 请完成系统授权", false);
         PortalRequest::queryVersion("org.freedesktop.portal.GlobalShortcuts", this,
             [this, preferred, job](uint version, QString error) {
                 if (job != generation)
@@ -331,6 +403,27 @@ class PortalHotkey final : public IHotkeyBackend {
     }
 
   private slots:
+    /**
+     * @brief 转发当前 GNOME 绑定的按键和窗口激活令牌。
+     * @param action 扩展注册并返回的动作 ID。
+     * @param token GNOME 提供的窗口激活令牌，可为空。
+     */
+    void gnomeTriggered(uint action, const QString &token) {
+        if (action && action == gnomeAction) {
+            emit activationTokenAvailable(token);
+            emit activated();
+        }
+    }
+    /**
+     * @brief 扩展停用并释放按键后，恢复 Portal 快捷键。
+     * @param action 扩展刚解除的动作 ID。
+     */
+    void gnomeLost(uint action) {
+        if (action && action == gnomeAction) {
+            gnomeAction = 0;
+            bindPortal(gnomeFallbackTrigger, generation);
+        }
+    }
     void triggered(const QDBusObjectPath &path, const QString &id, qulonglong, const QVariantMap &options) {
         if (registered && path.path() == session && id == "capture") {
             emit activationTokenAvailable(options.value("activation_token").toString());

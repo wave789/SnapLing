@@ -12,6 +12,8 @@
 
 第 18 版进一步在框选期间把整屏图像交给 Qt 解码，并在冻结遮罩下面提前映射编辑窗口。松开左键时，GNOME 在当前选区上绘制完整绿框和八个手柄；Qt 复用预先准备的图像和窗口，绘制最终选区后确认接管，再由 GNOME 释放遮罩和输入。快速拖选或切换到尚未预取的显示器时，GNOME 保留最终选区框，直到交接完成。Esc 和右键可以取消交接。
 
+第 19 版由扩展注册 SnapLing 的主截图键，使系统快捷设置和日历展开时也能触发。扩展先冻结各屏再接管鼠标，拖选期间继续显示菜单。取消框选会回到原菜单，确认后编辑器使用包含菜单的冻结图。
+
 ## 系统单次截图提速
 
 GNOME 的单次截图 Portal 会等截图文件和闪光动画都完成，再把图片交给 SnapLing。此前的透明 CSS 只隐藏白色背景，约 500 毫秒的闪光淡出仍在运行。两个任务并行，因此缩短的时间取决于截图编码与动画的重叠程度。[GNOME 50 截图后端](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/50.0/src/screenshotdialog.c#L247-L255) · [GNOME Shell 50.1 的截图和过渡](https://github.com/GNOME/gnome-shell/blob/50.1/js/ui/screenshot.js#L2668-L2684)

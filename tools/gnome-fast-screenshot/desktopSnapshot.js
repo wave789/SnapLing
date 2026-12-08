@@ -37,12 +37,6 @@ async function fallbackDesktop() {
     return [{bounds: {x: 0, y: 0, width, height}, content, scale}];
 }
 
-export async function freezeMonitor(monitor) {
-    if (!stagePaintAvailable())
-        return fallbackDesktop();
-    return [render(frameSize(monitor), global.stage.paint_to_content.length === 4)];
-}
-
 export async function freezeDesktop(monitors) {
     const stage = global.stage;
     const [width, height] = global.display.get_size();
