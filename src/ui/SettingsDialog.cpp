@@ -34,9 +34,23 @@
 #include <QVBoxLayout>
 namespace SnapLing {
 namespace {
-QString baiduTranslateEndpoint() {
-    return qEnvironmentVariable("SNAPLING_BAIDU_ENDPOINT",
-                                "https://fanyi-api.baidu.com/api/trans/vip/translate");
+// 数字索引存于旧供应商配置，新预设须追加以保持原有索引有效。
+enum TranslationPreset { OllamaPreset, OpenAiPreset, BaiduPreset, BaiduLlmPreset,
+                         DeepSeekPreset };
+
+/**
+ * @brief 根据当前服务类型和端点恢复对应的设置预设。
+ * @param config 持久化的翻译供应商配置。
+ * @return 供应商类型下拉框索引。
+ */
+int translationPreset(const ProviderConfig &config) {
+    if (config.backend == TranslationBackend::BaiduGeneral)
+        return BaiduPreset;
+    if (config.backend == TranslationBackend::BaiduLargeModel)
+        return BaiduLlmPreset;
+    if (config.openAiEndpoint().host() == "api.deepseek.com")
+        return DeepSeekPreset;
+    return config.isLocal() ? OllamaPreset : OpenAiPreset;
 }
 } // namespace
 #ifndef Q_OS_WIN
@@ -249,29 +263,25 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     preset->addItem("本地 Ollama", int(TranslationBackend::OpenAiCompatible));
     preset->addItem("OpenAI 兼容服务", int(TranslationBackend::OpenAiCompatible));
     preset->addItem("百度通用文本翻译", int(TranslationBackend::BaiduGeneral));
-    const auto initialPreset = runtime.backend == TranslationBackend::BaiduGeneral   ? 2
-                               : runtime.isLocal()                                  ? 0
-                                                                                    : 1;
-    preset->setCurrentIndex(initialPreset);
+    preset->addItem("百度大模型文本翻译", int(TranslationBackend::BaiduLargeModel));
+    preset->addItem("DeepSeek", int(TranslationBackend::OpenAiCompatible));
+    preset->setCurrentIndex(translationPreset(runtime));
     ai->addRow("服务类型", preset);
     auto *name = new QLineEdit(runtime.name), *url = new QLineEdit(runtime.baseUrl),
          *model = new QLineEdit(runtime.model), *env = new QLineEdit(runtime.keyEnv),
          *appId = new QLineEdit(runtime.appId), *secret = new QLineEdit(runtime.sessionKey),
          *language = new QLineEdit(runtime.targetLanguage);
     name->setObjectName("translationProviderName");
+    url->setObjectName("translationBaseUrl");
+    model->setObjectName("translationModel");
     env->setObjectName("translationKeyEnv");
     secret->setObjectName("translationSecret");
     appId->setObjectName("baiduAppId");
     appId->setPlaceholderText("百度翻译控制台中的 AppID");
     secret->setEchoMode(QLineEdit::Password);
     secret->setPlaceholderText("留空可使用环境变量");
-    if (runtime.backend == TranslationBackend::BaiduGeneral && secret->text().isEmpty())
-        secret->setText(s.baiduSecret(runtime.appId));
-    connect(appId, &QLineEdit::textEdited, secret, [secret] { secret->clear(); });
-    connect(appId, &QLineEdit::editingFinished, secret, [&s, appId, secret] {
-        if (secret->text().isEmpty())
-            secret->setText(s.baiduSecret(appId->text()));
-    });
+    if (secret->text().isEmpty())
+        secret->setText(s.translationSecret(runtime));
     ai->addRow("名称", name);
     ai->addRow("Base URL", url);
     ai->addRow("模型", model);
@@ -281,18 +291,20 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     ai->addRow("目标语言", language);
     auto *disableThinking = new QCheckBox("关闭思考模式（加快翻译）");
     disableThinking->setChecked(runtime.disableThinking);
-    disableThinking->setToolTip(
-        "适用于 Ollama 和支持 reasoning_effort 的兼容服务。服务不支持此参数时，请取消勾选。");
+    disableThinking->setToolTip("适用于 DeepSeek、Ollama 和支持 reasoning_effort 的服务。");
     auto *timeout = new QSpinBox;
     timeout->setRange(1, 600);
     timeout->setValue(runtime.timeoutSeconds);
     ai->addRow("超时（秒）", timeout);
     auto *tokens = new QSpinBox;
-    tokens->setRange(128, 65536);
+    // 服务端默认值会省略可选字段，兼容限制生成参数的模型。
+    tokens->setRange(0, 65536);
+    tokens->setSpecialValueText("服务默认");
     tokens->setValue(runtime.maxTokens);
     ai->addRow("最大输出 token", tokens);
     auto *temp = new QDoubleSpinBox;
-    temp->setRange(0, 2);
+    temp->setRange(-1, 2);
+    temp->setSpecialValueText("服务默认");
     temp->setSingleStep(.1);
     temp->setValue(runtime.temperature);
     ai->addRow("Temperature", temp);
@@ -301,9 +313,13 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     ai->addRow(json);
     ai->addRow(disableThinking);
     auto applyBackendVisibility = [=] {
-        const bool baidu =
-            TranslationBackend(preset->currentData().toInt()) == TranslationBackend::BaiduGeneral;
-        secret->setPlaceholderText(baidu ? "留空可使用此 AppID 已保存的密钥或环境变量" : "本次运行有效，留空使用环境变量");
+        const int index = preset->currentIndex();
+        const bool baidu = index == BaiduPreset || index == BaiduLlmPreset;
+        auto *secretLabel = qobject_cast<QLabel *>(ai->labelForField(secret));
+        secretLabel->setText(index == BaiduPreset ? "密钥" : "API Key");
+        secret->setPlaceholderText("留空可使用系统密钥环或环境变量");
+        const auto backend = TranslationBackend(preset->currentData().toInt());
+        secret->setToolTip(baidu ? baiduTranslationKeyEnv(backend) : QString());
         ai->setRowVisible(url, !baidu);
         ai->setRowVisible(model, !baidu);
         ai->setRowVisible(tokens, !baidu);
@@ -313,50 +329,18 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
         ai->setRowVisible(appId, baidu);
         ai->setRowVisible(env, !baidu);
     };
-    connect(preset, qOverload<int>(&QComboBox::activated), this, [=, &s](int index) {
-        const bool baidu =
-            TranslationBackend(preset->itemData(index).toInt()) == TranslationBackend::BaiduGeneral;
-        if (baidu) {
-            name->setText("百度通用文本翻译");
-            url->setText(baiduTranslateEndpoint());
-            model->clear();
-            if (env->text().trimmed().isEmpty() || env->text() == "SNAPLING_API_KEY")
-                env->setText("BAIDU_TRANSLATE_SECRET_KEY");
-            if (language->text().trimmed().isEmpty())
-                language->setText("简体中文");
-            secret->setText(s.baiduSecret(appId->text()));
-        } else if (index == 0) {
-            secret->clear();
-            name->setText("本地 Ollama");
-            url->setText("http://127.0.0.1:11434/v1");
-            model->setText("qwen3.5:4b");
-            env->setText("SNAPLING_API_KEY");
-            disableThinking->setChecked(true);
-        } else {
-            secret->clear();
-            name->setText("OpenAI 兼容服务");
-            url->clear();
-            model->clear();
-            if (env->text() == "BAIDU_TRANSLATE_SECRET_KEY")
-                env->setText("SNAPLING_API_KEY");
-            disableThinking->setChecked(false);
-        }
-        applyBackendVisibility();
-    });
     applyBackendVisibility();
     auto config = [=] {
         ProviderConfig p;
         p.backend = TranslationBackend(preset->currentData().toInt());
         p.name = name->text().trimmed();
-        p.baseUrl = p.backend == TranslationBackend::BaiduGeneral
-                        ? baiduTranslateEndpoint()
-                        : url->text().trimmed();
+        p.baseUrl = p.isBaidu() ? baiduTranslationEndpoint(p.backend)
+                               : url->text().trimmed();
         p.model = model->text().trimmed();
-        p.keyEnv = p.backend == TranslationBackend::BaiduGeneral
-                       ? QStringLiteral("BAIDU_TRANSLATE_SECRET_KEY")
-                       : env->text().trimmed();
+        p.keyEnv = p.isBaidu() ? baiduTranslationKeyEnv(p.backend)
+                              : env->text().trimmed();
         p.appId = appId->text().trimmed();
-        p.sessionKey = p.backend == TranslationBackend::BaiduGeneral ? secret->text().trimmed() : secret->text();
+        p.sessionKey = secret->text().trimmed();
         p.targetLanguage = language->text().trimmed();
         p.timeoutSeconds = timeout->value();
         p.maxTokens = tokens->value();
@@ -365,6 +349,44 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
         p.disableThinking = disableThinking->isChecked();
         return p;
     };
+    auto loadCredential = [=, &s] {
+        if (secret->text().isEmpty())
+            secret->setText(s.translationSecret(config()));
+    };
+    // 改变账户或服务地址后，清空旧凭据，防止把它发送给另一个服务。
+    connect(appId, &QLineEdit::textEdited, secret, &QLineEdit::clear);
+    connect(url, &QLineEdit::textEdited, secret, &QLineEdit::clear);
+    connect(appId, &QLineEdit::editingFinished, secret, loadCredential);
+    connect(url, &QLineEdit::editingFinished, secret, loadCredential);
+    connect(preset, qOverload<int>(&QComboBox::activated), this, [=](int index) {
+        const auto backend = TranslationBackend(preset->itemData(index).toInt());
+        name->setText(preset->itemText(index));
+        secret->clear();
+        model->clear();
+        url->clear();
+        if (index == BaiduPreset || index == BaiduLlmPreset) {
+            url->setText(baiduTranslationEndpoint(backend));
+            env->setText(baiduTranslationKeyEnv(backend));
+            if (language->text().trimmed().isEmpty())
+                language->setText("简体中文");
+        } else if (index == DeepSeekPreset) {
+            url->setText("https://api.deepseek.com");
+            model->setText("deepseek-flash");
+            env->setText("DEEPSEEK_API_KEY");
+            json->setChecked(true);
+            disableThinking->setChecked(true);
+        } else if (index == OllamaPreset) {
+            url->setText("http://127.0.0.1:11434/v1");
+            model->setText("qwen3.5:4b");
+            env->setText("SNAPLING_API_KEY");
+            disableThinking->setChecked(true);
+        } else {
+            env->setText("SNAPLING_API_KEY");
+            disableThinking->setChecked(false);
+        }
+        applyBackendVisibility();
+        loadCredential();
+    });
     auto profiles =
         std::make_shared<QJsonArray>(QJsonDocument::fromJson(s.value("ai/profiles").toByteArray()).array());
     auto *profilesBox = new QComboBox;
@@ -376,7 +398,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     };
     refreshProfiles();
     ai->insertRow(0, "已保存供应商", profilesBox);
-    connect(profilesBox, qOverload<int>(&QComboBox::activated), this, [=, &s](int i) {
+    connect(profilesBox, qOverload<int>(&QComboBox::activated), this, [=](int i) {
         if (i < 0 || i >= profiles->size())
             return;
         auto o = profiles->at(i).toObject();
@@ -385,14 +407,14 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
             (o["name"].toString().contains("百度") || o["url"].toString().contains("baidu", Qt::CaseInsensitive)))
             backend = TranslationBackend::BaiduGeneral;
         int presetIndex = o.value("preset").toInt(-1);
-        if (presetIndex < 0)
-            presetIndex = backend == TranslationBackend::BaiduGeneral
-                              ? 2
-                              : (o["url"].toString().contains("127.0.0.1") ||
-                                         o["url"].toString().contains("localhost")
-                                     ? 0
-                                     : 1);
-        preset->setCurrentIndex(qBound(0, presetIndex, preset->count() - 1));
+        if (presetIndex < 0 || presetIndex >= preset->count() ||
+            preset->itemData(presetIndex).toInt() != int(backend)) {
+            ProviderConfig saved;
+            saved.backend = backend;
+            saved.baseUrl = o["url"].toString();
+            presetIndex = translationPreset(saved);
+        }
+        preset->setCurrentIndex(presetIndex);
         name->setText(o["name"].toString());
         url->setText(o["url"].toString());
         model->setText(o["model"].toString());
@@ -407,9 +429,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
             o["url"].toString().contains("127.0.0.1") || o["url"].toString().contains("localhost")));
         applyBackendVisibility();
         secret->clear();
-        if (backend == TranslationBackend::BaiduGeneral) {
-            secret->setText(s.baiduSecret(o["appId"].toString()));
-        }
+        loadCredential();
     });
     auto *profileButtons = new QWidget;
     auto *profileRow = new QHBoxLayout(profileButtons);
@@ -419,17 +439,21 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     profileRow->addWidget(remember);
     profileRow->addWidget(forget);
     ai->addRow(profileButtons);
+    // 配置和供应商列表只保存索引字段，由系统密钥环持久化实际凭据。
     auto saveCredential = [this](const ProviderConfig &candidate) {
-        if (candidate.backend != TranslationBackend::BaiduGeneral)
-            return true;
-        if (candidate.appId.isEmpty()) {
+        if (candidate.isBaidu() && candidate.appId.isEmpty()) {
             QMessageBox::warning(this, "百度翻译", "请先填写与密钥对应的百度 AppID。");
             return false;
         }
         if (candidate.sessionKey.isEmpty())
             return true;
+        const auto credential = candidate.credentialName();
+        if (credential.isEmpty()) {
+            QMessageBox::warning(this, "翻译服务", "请填写有效的 API 地址后再保存密钥。");
+            return false;
+        }
         QString error;
-        if (SecretStore::store(SecretStore::baiduTranslationCredential(candidate.appId), candidate.sessionKey, &error))
+        if (SecretStore::store(credential, candidate.sessionKey, &error))
             return true;
         QMessageBox::warning(this, "密钥未保存", error);
         return false;
@@ -475,47 +499,38 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     ai->addRow(test);
     auto *openAiProvider = new OpenAiTranslationProvider(this);
     auto *baiduProvider = new BaiduTranslationProvider(this);
-    connect(test, &QPushButton::clicked, this, [this, openAiProvider, baiduProvider, config, &s] {
+    // 用固定示例验证实际翻译端点和模型，兼容只实现 Chat Completions 的网关。
+    connect(test, &QPushButton::clicked, this, [=, &s] {
         auto candidate = config();
-        if (candidate.backend == TranslationBackend::BaiduGeneral) {
-            if (candidate.appId.isEmpty()) {
-                QMessageBox::warning(this, "百度翻译",
-                                     "百度 AppID 为空，请确认已填写“百度 AppID”。");
-                return;
-            }
-            const auto environmentSecret =
-                qEnvironmentVariable(candidate.keyEnv.toUtf8().constData());
-            if (candidate.sessionKey.isEmpty())
-                candidate.sessionKey = s.baiduSecret(candidate.appId);
-            if (candidate.sessionKey.isEmpty() && environmentSecret.isEmpty()) {
-                QMessageBox::warning(this, "百度翻译",
-                                     "百度密钥为空，请填写“密钥”，或设置环境变量 "
-                                     "BAIDU_TRANSLATE_SECRET_KEY。");
-                return;
-            }
-            TranslationUnit unit;
-            unit.id = "connection-test";
-            unit.source = "Hello";
-            unit.box = {0, 0, 100, 20};
-            unit.language = candidate.targetLanguage;
-            baiduProvider->translate({unit}, candidate);
-        } else {
-            openAiProvider->testConnection(candidate);
-        }
+        if (candidate.sessionKey.isEmpty())
+            candidate.sessionKey = s.translationSecret(candidate);
+        TranslationUnit unit;
+        unit.id = "connection-test";
+        unit.source = "Hello";
+        unit.language = candidate.targetLanguage;
+        auto *provider = candidate.isBaidu()
+                             ? static_cast<ITranslationProvider *>(baiduProvider)
+                             : static_cast<ITranslationProvider *>(openAiProvider);
+        test->setEnabled(false);
+        provider->translate({unit}, candidate);
     });
-    connect(openAiProvider, &OpenAiTranslationProvider::connectionResult, this,
-            [this](bool, QString message) { QMessageBox::information(this, "连接测试", message); });
-    connect(baiduProvider, &ITranslationProvider::completed, this,
-            [this](auto units, qint64) {
-                QMessageBox::information(
-                    this, "连接测试",
-                    "百度翻译连接成功，测试译文：" + (units.isEmpty() ? QString() : units.first().target));
-            });
-    connect(baiduProvider, &ITranslationProvider::failed, this,
-            [this](QString message) { QMessageBox::warning(this, "连接测试", message); });
+    for (auto *provider : {static_cast<ITranslationProvider *>(openAiProvider),
+                           static_cast<ITranslationProvider *>(baiduProvider)}) {
+        connect(provider, &ITranslationProvider::completed, this,
+                [this, test](const QVector<TranslationUnit> &units, qint64) {
+                    test->setEnabled(true);
+                    QMessageBox::information(this, "连接测试",
+                                             "测试译文：" + units.first().target);
+                });
+        connect(provider, &ITranslationProvider::failed, this,
+                [this, test](const QString &message) {
+                    test->setEnabled(true);
+                    QMessageBox::warning(this, "连接测试", message);
+                });
+    }
     auto *privacy =
-        new QLabel("供应商类型和百度 AppID 会保存；百度密钥按 AppID 写入系统密钥环。"
-                   "使用当前填写的密钥，其次使用已保存密钥；均为空时读取环境变量。"
+        new QLabel("密钥保存到系统密钥环，按百度 AppID 或兼容服务的地址与名称区分。"
+                   "当前输入优先，其次是已保存密钥，最后读取环境变量。"
                    "截图文本仅在主动翻译时发送到所选服务。");
     privacy->setWordWrap(true);
     ai->addRow(privacy);

@@ -54,6 +54,10 @@ void EditorSession::initialize() {
     connectTranslationProvider(provider);
     connectTranslationProvider(baiduProvider);
 }
+/**
+ * @brief 把供应商结果接入文档，并记录生成当前译文的供应商和模型。
+ * @param engine 生命周期与会话一致的翻译供应商。
+ */
 void EditorSession::connectTranslationProvider(ITranslationProvider &engine) {
     connect(&engine, &ITranslationProvider::completed, this, [this](auto units, qint64 ms) {
         setTask(Task::Idle);
@@ -67,6 +71,8 @@ void EditorSession::connectTranslationProvider(ITranslationProvider &engine) {
                             fitTranslation(unit.target, unit.box, document.original().size(), unit.fontSize).overflow;
             overflow += unit.overflow;
         }
+        lastTranslationProvider = requestConfig.credentialName();
+        lastTranslationModel = requestConfig.model;
         document.change([units](auto &state) {
             state.translations = units;
             state.translationMode = 1;
@@ -163,6 +169,10 @@ void EditorSession::translate(QVector<OcrLine> selected) {
     translationLines = selected.isEmpty() ? document.state().ocr : std::move(selected);
     startTranslation();
 }
+/**
+ * @brief 切换译文显示；供应商或模型变更后重新请求翻译。
+ * @param selected 用户选择的 OCR 文字，空时处理整张截图。
+ */
 void EditorSession::toggleTranslation(QVector<OcrLine> selected) {
     if (translationEnabled) {
         setTranslationEnabled(false);
@@ -172,7 +182,12 @@ void EditorSession::toggleTranslation(QVector<OcrLine> selected) {
         notify("已取消翻译，显示原图。标注和译文图层已保留。");
         return;
     }
-    if (currentTask == Task::Idle && selected.isEmpty() && !document.state().translations.isEmpty() &&
+    // 从旧项目加载的译文没有会话来源，仍允许直接显示。
+    const bool sameProvider = lastTranslationProvider.isEmpty() ||
+                              (lastTranslationProvider == config.credentialName() &&
+                               lastTranslationModel == config.model);
+    if (currentTask == Task::Idle && selected.isEmpty() && sameProvider &&
+        !document.state().translations.isEmpty() &&
         document.state().translations.first().language == config.targetLanguage) {
         document.change([](auto &state) { state.translationMode = 1; });
         notify("已显示译文，再次点击翻译可恢复原图。");
@@ -180,18 +195,23 @@ void EditorSession::toggleTranslation(QVector<OcrLine> selected) {
     }
     translate(std::move(selected));
 }
+/**
+ * @brief 为当前 OCR 文字准备翻译请求并选择相应的供应商。
+ * @details 远程兼容服务等待发送确认，百度两类服务共用同一异步调度。
+ */
 void EditorSession::startTranslation() {
     if (translationLines.isEmpty()) {
         setTranslationEnabled(false);
         notify("没有可翻译的文字，请调整选区后重新 OCR。", true);
         return;
     }
-    if (config.backend == TranslationBackend::BaiduGeneral && config.sessionKey.isEmpty()) {
-        config.sessionKey = settings.baiduSecret(config.appId);
-        qInfo("baidu_keyring_loaded=%d", !config.sessionKey.isEmpty());
-    }
+    // 旧版百度通用凭据只在设置类中迁移，其他凭据由供应商按索引读取。
+    if (config.backend == TranslationBackend::BaiduGeneral &&
+        config.sessionKey.isEmpty())
+        config.sessionKey = settings.translationSecret(config);
     requestConfig = config;
-    requestUnits = translationUnits(translationLines, requestConfig.targetLanguage, !translateSelected);
+    requestUnits = translationUnits(translationLines, requestConfig.targetLanguage,
+                                    !translateSelected);
     preservedLines = translationLines.size() - requestUnits.size();
     if (requestUnits.isEmpty()) {
         setTranslationEnabled(false);
@@ -199,8 +219,7 @@ void EditorSession::startTranslation() {
         return;
     }
     const auto endpoint = translationEndpoint();
-    if (!requestConfig.isLocal() &&
-        requestConfig.backend != TranslationBackend::BaiduGeneral) {
+    if (!requestConfig.isLocal() && !requestConfig.isBaidu()) {
         approvalPending = true;
         notify("等待允许将 OCR 文字发送到：" + endpoint);
         emit taskChanged();
@@ -208,11 +227,11 @@ void EditorSession::startTranslation() {
         return;
     }
     auto *translationProvider =
-        requestConfig.backend == TranslationBackend::BaiduGeneral
+        requestConfig.isBaidu()
             ? static_cast<ITranslationProvider *>(&baiduProvider)
             : static_cast<ITranslationProvider *>(&provider);
     setTask(Task::Translating);
-    notify(requestConfig.backend == TranslationBackend::BaiduGeneral
+    notify(requestConfig.isBaidu()
                ? "正在请求百度翻译：可继续编辑"
                : "本机翻译：" + endpoint + " · 可继续编辑");
     translationProvider->translate(requestUnits, requestConfig);
@@ -221,6 +240,11 @@ QString EditorSession::translationEndpoint() const {
     return QUrl(requestConfig.baseUrl)
         .adjusted(QUrl::RemoveUserInfo | QUrl::RemoveQuery | QUrl::RemoveFragment).toString();
 }
+/**
+ * @brief 处理远程兼容服务的确认并发送请求。
+ * @param allowed 用户允许发送 OCR 文字时为 true。
+ * @details 等待期间若截图已更换，则丢弃此前准备的请求。
+ */
 void EditorSession::approveTranslation(bool allowed) {
     if (!approvalPending)
         return;
@@ -235,11 +259,7 @@ void EditorSession::approveTranslation(bool allowed) {
         return;
     setTask(Task::Translating);
     notify("正在请求翻译服务… 可继续编辑");
-    auto *translationProvider =
-        requestConfig.backend == TranslationBackend::BaiduGeneral
-            ? static_cast<ITranslationProvider *>(&baiduProvider)
-            : static_cast<ITranslationProvider *>(&provider);
-    translationProvider->translate(requestUnits, requestConfig);
+    provider.translate(requestUnits, requestConfig);
 }
 void EditorSession::cancel() {
     if (currentTask != Task::Idle || approvalPending)

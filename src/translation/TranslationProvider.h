@@ -24,11 +24,7 @@ class OpenAiTranslationProvider final : public ITranslationProvider {
     explicit OpenAiTranslationProvider(QObject *parent = nullptr);
     void translate(QVector<TranslationUnit>, ProviderConfig) override;
     void cancel() override;
-    void testConnection(ProviderConfig config);
     static bool parse(QString content, QVector<TranslationUnit> &units, QString &error);
-    static QUrl endpoint(QString base, QString path);
-  signals:
-    void connectionResult(bool ok, QString message);
 
   private:
     QNetworkAccessManager network;

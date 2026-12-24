@@ -694,6 +694,59 @@ class TestCore : public QObject {
         QCOMPARE(translated[0].target, QString("你好"));
         QCOMPARE(translated[1].target, QString("世界"));
     }
+    /**
+     * @brief 验证百度大模型从编辑器直达翻译接口，并按 OCR 行回填译文。
+     *
+     * 本地服务校验 JSON、Bearer 认证和模型类型，不依赖正式账户。
+     */
+    void baiduLargeModelTranslation() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QByteArray received;
+        const QJsonArray results{QJsonObject{{"src", "Hello + %20"}, {"dst", "你好"}},
+                                 QJsonObject{{"src", "World"}, {"dst", "世界"}}};
+        serveChat(server, {{"from", "en"}, {"to", "zh"}, {"trans_result", results}},
+                  received);
+
+        QTemporaryDir tmp;
+        Settings settings(tmp.filePath("settings.ini"));
+        ProviderConfig config;
+        config.backend = TranslationBackend::BaiduLargeModel;
+        config.appId = "test-app";
+        config.sessionKey = "test-api-key";
+        config.baseUrl = QString("http://127.0.0.1:%1/ait/api/aiTextTranslate")
+                             .arg(server.serverPort());
+        EditorSession session(sample(), settings, config);
+        session.document.change([](auto &state) {
+            state.ocr = {{"a", "Hello + %20", {10, 10, 130, 20}, {}, .9},
+                         {"b", "World", {10, 40, 130, 20}, {}, .9}};
+        });
+        QSignalSpy approval(&session, &EditorSession::translationApprovalRequested);
+        session.toggleTranslation();
+        QTRY_COMPARE_WITH_TIMEOUT(session.document.state().translations.size(), 2,
+                                  5000);
+        QCOMPARE(approval.size(), 0);
+        QCOMPARE(session.document.state().translations[0].target, QString("你好"));
+        QCOMPARE(session.document.state().translations[1].target, QString("世界"));
+        QVERIFY(received.startsWith("POST /ait/api/aiTextTranslate HTTP/1.1\r\n"));
+        const auto boundary = received.indexOf("\r\n\r\n");
+        const auto headers = received.left(boundary).toLower();
+        QVERIFY(headers.contains("\r\nauthorization: bearer test-api-key"));
+        QVERIFY(headers.contains("\r\ncontent-type: application/json"));
+        const auto body = QJsonDocument::fromJson(received.mid(boundary + 4)).object();
+        const QJsonObject expected{{"appid", "test-app"}, {"q", "Hello + %20\nWorld"},
+                                   {"from", "auto"}, {"to", "zh"},
+                                   {"model_type", "llm"}};
+        QCOMPARE(body, expected);
+
+        // 目标语言相同也要使用新服务翻译，避免从上一家供应商复用译文。
+        session.toggleTranslation();
+        config.backend = TranslationBackend::OpenAiCompatible;
+        config.baseUrl = "https://example.test/v1";
+        session.toggleTranslation();
+        QCOMPARE(approval.size(), 1);
+        session.approveTranslation(false);
+    }
     void baiduTranslationDoesNotRequestSecondConfirmation() {
         QTemporaryDir tmp;
         Settings settings(tmp.filePath("settings.ini"));
@@ -839,10 +892,20 @@ class TestCore : public QObject {
         QVERIFY(!f.readAll().contains("secret-must-not-persist"));
         QCOMPARE(settings.value("hotkey/capture").toString(), QString("Ctrl+Shift+F8"));
     }
+    /** @brief 为两类百度服务提供相同的凭据持久化测试。 */
+    void baiduProviderCanBeSavedWithoutPersistingSecret_data() {
+        QTest::addColumn<int>("service");
+        QTest::newRow("general") << int(TranslationBackend::BaiduGeneral);
+        QTest::newRow("large-model") << int(TranslationBackend::BaiduLargeModel);
+    }
+    /**
+     * @brief 验证设置页重启后取回所选服务的凭据，配置文件仅持久化 AppID。
+     */
     void baiduProviderCanBeSavedWithoutPersistingSecret() {
 #ifdef Q_OS_WIN
         QSKIP("系统密钥环测试使用 Linux secret-tool");
 #endif
+        QFETCH(int, service);
         QTemporaryDir tmp;
         QVERIFY(installSecretTool(tmp));
         const auto oldPath = qEnvironmentVariable("PATH");
@@ -858,13 +921,13 @@ class TestCore : public QObject {
         auto *secret = dialog.findChild<QLineEdit *>("translationSecret");
         auto *profiles = dialog.findChild<QComboBox *>("translationProfiles");
         QVERIFY(backend && appId && name && env && secret && profiles);
-        const int index = backend->findData(int(TranslationBackend::BaiduGeneral));
+        const int index = backend->findData(service);
         QVERIFY(index >= 0);
         backend->setCurrentIndex(index);
         QVERIFY(QMetaObject::invokeMethod(backend, "activated", Qt::DirectConnection, Q_ARG(int, index)));
         name->setText("我的百度翻译");
         appId->setText("saved-app-id");
-        env->setText("BAIDU_TRANSLATE_SECRET_KEY");
+        QCOMPARE(env->text(), baiduTranslationKeyEnv(TranslationBackend(service)));
         secret->setText("session-secret");
         QPushButton *remember = nullptr;
         for (auto *button : dialog.findChildren<QPushButton *>())
@@ -883,7 +946,7 @@ class TestCore : public QObject {
         QVERIFY(buttons);
         buttons->button(QDialogButtonBox::Save)->click();
         QCOMPARE(dialog.result(), int(QDialog::Accepted));
-        QCOMPARE(config.backend, TranslationBackend::BaiduGeneral);
+        QCOMPARE(int(config.backend), service);
         QCOMPARE(config.appId, QString("saved-app-id"));
         QCOMPARE(config.sessionKey, QString("session-secret"));
         QCOMPARE(Settings(tmp.filePath("settings.ini")).provider().appId, QString("saved-app-id"));
@@ -892,8 +955,14 @@ class TestCore : public QObject {
         SettingsDialog restarted(settings, restored);
         QCOMPARE(restarted.findChild<QLineEdit *>("translationSecret")->text(), QString("session-secret"));
         QVERIFY(SecretStore::store(SecretStore::baiduTranslationCredential("another-app"), "another-secret"));
-        QCOMPARE(SecretStore::loadBaiduTranslationSecret("saved-app-id"), QString("session-secret"));
+        QCOMPARE(SecretStore::load(config.credentialName()),
+                 QString("session-secret"));
         QCOMPARE(SecretStore::loadBaiduTranslationSecret("another-app"), QString("another-secret"));
+        auto otherProtocol = config;
+        otherProtocol.backend = config.backend == TranslationBackend::BaiduGeneral
+                                    ? TranslationBackend::BaiduLargeModel
+                                    : TranslationBackend::BaiduGeneral;
+        QVERIFY(SecretStore::load(otherProtocol.credentialName()).isEmpty());
     }
     void baiduSaveFailureKeepsDialogOpenAndPreservesSettings() {
 #ifdef Q_OS_WIN
@@ -1093,6 +1162,89 @@ class TestCore : public QObject {
         QTRY_COMPARE_WITH_TIMEOUT(receivedAppId, QByteArray("ui-app-id"), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(messageBox != nullptr, 5000);
         QVERIFY2(signatureError.isEmpty(), qPrintable(signatureError));
+    }
+    /**
+     * @brief 验证 DeepSeek 预设可编辑并经实际 Chat Completions 测试。
+     *
+     * 用只提供翻译端点的本地服务验证完整地址、查询参数和模型。
+     */
+    void openAiSettingsTestsChatCompletion() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QByteArray received;
+        const QJsonObject message{
+            {"content", R"({"translations":[{"id":"connection-test","text":"你好"}]})"}};
+        const QJsonArray choices{QJsonObject{{"message", message},
+                                             {"finish_reason", "stop"}}};
+        serveChat(server, {{"choices", choices}}, received);
+
+        QTemporaryDir tmp;
+#ifndef Q_OS_WIN
+        QVERIFY(installSecretTool(tmp));
+        const auto oldPath = qEnvironmentVariable("PATH");
+        const auto restore = qScopeGuard([oldPath] {
+            qputenv("PATH", oldPath.toUtf8());
+        });
+        qputenv("PATH", (tmp.path() + ":" + oldPath).toUtf8());
+#endif
+        Settings settings(tmp.filePath("settings.ini"));
+        ProviderConfig config;
+        config.sessionKey = "test-startup-key";
+        SettingsDialog dialog(settings, config);
+        auto *backend = dialog.findChild<QComboBox *>("translationBackend");
+        auto *url = dialog.findChild<QLineEdit *>("translationBaseUrl");
+        auto *model = dialog.findChild<QLineEdit *>("translationModel");
+        auto *env = dialog.findChild<QLineEdit *>("translationKeyEnv");
+        auto *secret = dialog.findChild<QLineEdit *>("translationSecret");
+        QVERIFY(backend && url && model && env && secret);
+        const int index = backend->findText("DeepSeek");
+        QVERIFY(index >= 0);
+        backend->setCurrentIndex(index);
+        QVERIFY(QMetaObject::invokeMethod(backend, "activated", Qt::DirectConnection,
+                                          Q_ARG(int, index)));
+        QCOMPARE(url->text(), QString("https://api.deepseek.com"));
+        QCOMPARE(model->text(), QString("deepseek-flash"));
+        QCOMPARE(env->text(), QString("DEEPSEEK_API_KEY"));
+        const QString endpoint =
+            "http://127.0.0.1:%1/gateway/chat/completions?api-version=1";
+        url->setText(endpoint.arg(server.serverPort()));
+        model->setText("test-model");
+        secret->setText("test-openai-key");
+        QString result;
+        QTimer dismiss;
+        connect(&dismiss, &QTimer::timeout, this, [&] {
+            for (auto *widget : QApplication::topLevelWidgets())
+                if (auto *box = qobject_cast<QMessageBox *>(widget)) {
+                    result = box->text();
+                    box->accept();
+                }
+        });
+        dismiss.start(20);
+        QPushButton *test = nullptr;
+        for (auto *button : dialog.findChildren<QPushButton *>())
+            if (button->text() == "测试连接")
+                test = button;
+        QVERIFY(test);
+        test->click();
+        QTRY_VERIFY_WITH_TIMEOUT(result.contains("你好"), 5000);
+        QVERIFY(received.startsWith(
+            "POST /gateway/chat/completions?api-version=1 HTTP/1.1\r\n"));
+        const auto boundary = received.indexOf("\r\n\r\n");
+        QVERIFY(received.left(boundary).toLower()
+                    .contains("\r\nauthorization: bearer test-openai-key"));
+        const auto body = QJsonDocument::fromJson(received.mid(boundary + 4)).object();
+        QCOMPARE(body.value("model").toString(), QString("test-model"));
+#ifndef Q_OS_WIN
+        auto *buttons = dialog.findChild<QDialogButtonBox *>();
+        QVERIFY(buttons);
+        buttons->button(QDialogButtonBox::Save)->click();
+        QCOMPARE(dialog.result(), int(QDialog::Accepted));
+        auto saved = settings.provider();
+        QVERIFY(saved.sessionKey.isEmpty());
+        QCOMPARE(settings.translationSecret(saved), QString("test-openai-key"));
+        saved.baseUrl = "https://different.example/v1";
+        QVERIFY(settings.translationSecret(saved).isEmpty());
+#endif
     }
     void legacyScreenshotMigratesToInstantSelection() {
         QTemporaryDir tmp;

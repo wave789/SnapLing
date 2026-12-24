@@ -2,9 +2,11 @@
 #include <QSettings>
 #include <QUrl>
 namespace SnapLing {
-enum class TranslationBackend { OpenAiCompatible, BaiduGeneral };
+enum class TranslationBackend { OpenAiCompatible, BaiduGeneral, BaiduLargeModel };
 QString translationBackendId(TranslationBackend backend);
 TranslationBackend translationBackendFromId(const QString &id);
+QString baiduTranslationEndpoint(TranslationBackend backend);
+QString baiduTranslationKeyEnv(TranslationBackend backend);
 struct ProviderConfig {
     TranslationBackend backend = TranslationBackend::OpenAiCompatible;
     QString name = "本地 Ollama", baseUrl = "http://127.0.0.1:11434/v1", model = "qwen3.5:4b",
@@ -14,6 +16,9 @@ struct ProviderConfig {
     double temperature = 0.1;
     bool structuredJson = true, disableThinking = true;
     bool isLocal() const;
+    bool isBaidu() const;
+    QUrl openAiEndpoint() const;
+    QString credentialName() const;
 };
 class Settings {
   public:
@@ -23,6 +28,7 @@ class Settings {
     void set(QString key, QVariant value);
     ProviderConfig provider() const;
     QString baiduSecret(const QString &appId) const;
+    QString translationSecret(const ProviderConfig &p) const;
     void saveProvider(const ProviderConfig &p);
     QString fileName() const {
         return store.fileName();

@@ -70,6 +70,7 @@ class EditorSession final : public QObject {
     bool translationEnabled = false;
     int preservedLines = 0;
     QString lastMessage, lastSavedPath;
+    QString lastTranslationProvider, lastTranslationModel;
     ProviderConfig requestConfig;
 };
 } // namespace SnapLing
