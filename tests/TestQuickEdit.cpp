@@ -1,6 +1,7 @@
 #include "app/Application.h"
 #include "selection/SelectionOverlay.h"
 #include "ui/EditorWindow.h"
+#include "ui/PinWindow.h"
 #include <QApplication>
 #include <QAction>
 #include <QClipboard>
@@ -13,6 +14,7 @@
 #include <QMessageBox>
 #include <QMenu>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QScreen>
 #include <QTcpServer>
@@ -21,6 +23,7 @@
 #include <QTextEdit>
 #include <QToolBar>
 #include <QToolButton>
+#include <QWindow>
 #include <QtTest>
 #include <X11/Xlib.h>
 
@@ -191,6 +194,70 @@ class TestQuickEdit : public QObject {
             socket->abort();
         fixture.terminate();
         QVERIFY(fixture.waitForFinished(3000));
+    }
+    /** @brief 覆盖普通选框和工具栏宽于选框的情况。 */
+    void pinEndsCapture_data() {
+        QTest::addColumn<int>("regionWidth");
+        QTest::newRow("regular") << 700;
+        QTest::newRow("narrow") << 295;
+    }
+    /**
+     * @brief 验证钉图先原位出现，后续截图取消时保持位置及窗口状态。
+     */
+    void pinEndsCapture() {
+        QFETCH(int, regionWidth);
+        capture(QRect(25, 25, regionWidth, 380), true, false, false);
+        auto *button = overlay->findChild<QToolButton *>("selectionPinButton");
+        QVERIFY(button && button->isVisible());
+        QVERIFY(button->text().isEmpty());
+        QCOMPARE(button->toolButtonStyle(), Qt::ToolButtonIconOnly);
+        const auto before = overlay->selectionWidgetRect();
+        QVERIFY(!button->geometry().intersects(before));
+        const auto pinBefore = button->pos();
+        QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, before.center());
+        QTest::mouseMove(overlay, before.center() + QPoint(20, 16));
+        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier,
+                            before.center() + QPoint(20, 16));
+        const auto adjusted = overlay->selectionWidgetRect();
+        QVERIFY(adjusted.topLeft() != before.topLeft());
+        QVERIFY(!button->geometry().intersects(adjusted));
+        QCOMPARE(button->pos() - pinBefore, adjusted.topLeft() - before.topLeft());
+        const auto origin = overlay->mapToGlobal(adjusted.topLeft());
+        overlay->session()->document.change([](auto &state) {
+            state.ocr = {{"line", "Selectable text", {12, 14, 140, 20}, {}, .9}};
+        });
+        QTest::mouseClick(button, Qt::LeftButton);
+        QTRY_VERIFY(windows<SelectionOverlay>().isEmpty());
+        QVERIFY(windows<EditorWindow>().isEmpty());
+        QCOMPARE(windows<PinWindow>().size(), 1);
+        QPointer<PinWindow> pin = windows<PinWindow>().first();
+        const auto close = qScopeGuard([&pin] {
+            if (pin)
+                pin->close();
+        });
+        QVERIFY(pin->isVisible());
+        QTRY_COMPARE(pin->geometry().topLeft(), origin);
+        QVERIFY(qAbs(pin->width() - adjusted.width()) <= 1);
+        QVERIFY(qAbs(pin->height() - adjusted.height()) <= 1);
+        const auto previous = pin->pos();
+        const auto blank = pin->rect().center();
+        QTest::mousePress(pin, Qt::LeftButton, Qt::NoModifier, blank);
+        QTest::mouseMove(pin, blank + QPoint(25, 15));
+        QTest::mouseRelease(pin, Qt::LeftButton, Qt::NoModifier, blank);
+        QTRY_VERIFY(pin->pos() != previous);
+
+        // 即使 X11 重新显示后位置碰巧相同，也要捕获中途的隐藏与恢复。
+        const auto moved = pin->geometry();
+        QVERIFY(pin->windowHandle());
+        QSignalSpy pinVisibility(pin->windowHandle(), &QWindow::visibilityChanged);
+        capture(QRect(15, 15, 635, 355), true, false, false);
+        const bool visibleDuringCapture = pin && pin->isVisible();
+        overlay->close();
+        QTRY_VERIFY(windows<SelectionOverlay>().isEmpty());
+        QVERIFY(pin && pin->isVisible());
+        QCOMPARE(pin->geometry(), moved);
+        QVERIFY(pinVisibility.isEmpty());
+        QVERIFY(visibleDuringCapture);
     }
     void instantAnnotations() {
         capture();

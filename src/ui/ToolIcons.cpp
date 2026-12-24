@@ -8,6 +8,11 @@
 #include <QToolButton>
 
 namespace SnapLing {
+/**
+ * @brief 在统一的 24 像素坐标系内绘制操作图标。
+ * @param p 已配置颜色和缩放的画笔。
+ * @param icon 要绘制的操作图标。
+ */
 static void drawIcon(QPainter &p, ToolIcon icon) {
     auto line = [&](qreal x1, qreal y1, qreal x2, qreal y2) { p.drawLine(QPointF(x1, y1), QPointF(x2, y2)); };
     switch (icon) {
@@ -94,6 +99,13 @@ static void drawIcon(QPainter &p, ToolIcon icon) {
     case ToolIcon::Stop: p.drawRoundedRect(QRectF(6, 6, 12, 12), 2, 2); break;
     case ToolIcon::Confirm: p.drawPolyline(QPolygonF{{5, 12}, {10, 17}, {20, 6}}); break;
     case ToolIcon::Cancel: line(6, 6, 18, 18); line(18, 6, 6, 18); break;
+    case ToolIcon::Pin:
+        // 针尖指向左下方，便于和相邻的线段或保存图标区分。
+        p.drawPolygon(QPolygonF{{14, 3}, {21, 10}, {17, 11}, {15, 13},
+                                 {15, 16}, {12, 18}, {6, 12}, {8, 9},
+                                 {11, 9}, {13, 7}});
+        line(9, 15, 4, 20);
+        break;
     }
 }
 // 按当前按钮的实际尺寸绘制，选区首次显示时无需预生成所有尺寸和状态。

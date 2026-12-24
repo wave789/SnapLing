@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImageReader>
 #include <QImageWriter>
 #include <QJsonArray>
@@ -11,6 +12,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QFontMetricsF>
+#include <QRegion>
 #include <QSaveFile>
 #include <cmath>
 namespace SnapLing {
@@ -188,20 +190,83 @@ QTransform Document::imageTransform() const {
     }
     return QTransform::fromTranslate(-crop.x(), -crop.y()) * r * flip;
 }
-QImage Document::render(int omitAnnotation) const {
+/**
+ * @brief 从同一份排版提取当前画面中可选择的文字。
+ * @param state 当前编辑状态，文字框使用原图像素坐标。
+ * @param layouts 正在绘制的译文排版，顺序与 translations 相同。
+ * @param crop 实际输出的裁剪范围。
+ * @return 可选择的原文与译文行，排除被遮盖或裁掉的文字。
+ */
+static QVector<OcrLine> renderedText(const DocumentState &state,
+                                     const QVector<TextFit> &layouts, QRect crop) {
+    QRegion translated, redacted;
+    QHash<QString, int> order;
+    for (const auto &line : state.ocr)
+        order.insert(line.id, line.order);
+    for (const auto &annotation : state.annotations)
+        if (annotation.tool == Tool::Mosaic || annotation.tool == Tool::Blur)
+            redacted += annotation.bounds().toAlignedRect();
+
+    QVector<OcrLine> lines;
+    for (qsizetype i = 0; i < layouts.size(); ++i) {
+        const auto &fit = layouts[i];
+        if (fit.overflow || fit.lines.isEmpty())
+            continue;
+        const auto &unit = state.translations[i];
+        translated += fit.box.toAlignedRect();
+        const QFontMetricsF metrics(fit.font);
+        // 使用实际绘制的基线定位每一行，换行后的译文也可单独选中。
+        for (const auto &row : fit.lines) {
+            OcrLine line;
+            line.id = unit.id;
+            line.text = row.text;
+            line.box = metrics.tightBoundingRect(row.text).translated(row.baseline);
+            line.box = line.box.intersected(fit.box);
+            line.order = order.value(unit.id, int(state.ocr.size() + i));
+            lines << line;
+        }
+    }
+    for (const auto &line : state.ocr)
+        if (!translated.intersects(line.box.toAlignedRect()))
+            lines << line;
+
+    // 裁掉或打码的文字不能通过复制从截图中恢复。
+    lines.removeIf([&](const OcrLine &line) {
+        const auto box = line.box.toAlignedRect();
+        return box.isEmpty() || !crop.contains(box) || redacted.intersects(box);
+    });
+    return lines;
+}
+/**
+ * @brief 合成译文和标注，再应用文档的裁剪及几何变换。
+ * @param omitAnnotation 预览中临时隐藏的标注索引，负数表示全部显示。
+ * @param[out] visibleText 可选，接收可见文字及其变换前的像素坐标。
+ * @return 合成图像，原始截图为空时返回空图像。
+ */
+QImage Document::render(int omitAnnotation, QVector<OcrLine> *visibleText) const {
+    if (visibleText)
+        visibleText->clear();
     if (source.isNull())
         return {};
     QImage out = source;
-    if (!current.annotations.isEmpty() || (current.translationMode != 0 && !current.translations.isEmpty())) {
+    QVector<TextFit> layouts;
+    const bool showTranslation = current.translationMode != 0 &&
+                                 !current.translations.isEmpty();
+    if (!current.annotations.isEmpty() || showTranslation) {
         QPainter p(&out);
-        if (current.translationMode != 0)
-            drawTranslations(p, source, current.translations, current.panel);
+        if (showTranslation) {
+            layouts = layoutTranslations(source, current.translations, current.ocr);
+            drawTranslations(p, source, layouts, current.panel);
+        }
         for (int i = 0; i < current.annotations.size(); ++i)
             if (i != omitAnnotation)
                 paintAnnotation(p, source, current.annotations[i]);
     }
+    const auto crop = current.crop.intersected(source.rect());
+    if (visibleText)
+        *visibleText = renderedText(current, layouts, crop);
     if (current.crop != source.rect())
-        out = out.copy(current.crop.intersected(source.rect()));
+        out = out.copy(crop);
     if (current.rotation % 360)
         out = out.transformed(QTransform().rotate(current.rotation));
     if (current.flipH || current.flipV)
@@ -213,16 +278,28 @@ QImage Document::render(int omitAnnotation) const {
 #endif
     return out;
 }
+/**
+ * @brief 按和预览相同的边界校验译文，并原子写出合成图片。
+ * @param path 输出路径，由后缀选择 PNG 或 JPEG。
+ * @param[out] error 译文放不下或写入失败时的说明。
+ * @param bg JPEG 透明区域的填充色。
+ * @param quality JPEG 编码质量，限制在 1 到 100。
+ * @return 成功写出时为 true，失败时不会生成不完整图片。
+ */
 bool Document::exportImage(QString path, QString &error, QColor bg, int quality) const {
     QElapsedTimer timer;
     timer.start();
-    if (current.translationMode != 0)
-        for (const auto &u : current.translations) {
-            if (rendersTranslation(u) && fitTranslation(u.target, u.box, source.size(), u.fontSize).overflow) {
-                error = "部分译文无法完整放入图像。请关闭原地翻译后导出，或保存可编辑副本保留完整文本。";
+    if (current.translationMode != 0) {
+        const auto layouts = layoutTranslations(source, current.translations,
+                                                current.ocr);
+        for (const auto &fit : layouts) {
+            if (fit.overflow) {
+                error = "部分译文无法完整放入图像。请关闭原地翻译后导出，"
+                        "或保存可编辑副本保留完整文本。";
                 return false;
             }
         }
+    }
     auto image = render();
     if (image.isNull()) {
         error = "没有可导出的图像";

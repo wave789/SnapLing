@@ -1,6 +1,8 @@
 #include "SelectionOverlay.h"
 #include "editor/AnnotationTools.h"
 #include "editor/Canvas.h"
+#include "ui/PinWindow.h"
+#include "ui/SelectionBorder.h"
 #include "ui/ToolIcons.h"
 #include <QActionGroup>
 #include <QApplication>
@@ -278,6 +280,10 @@ QPainterPath SelectionOverlay::path() const {
         p.addRect(selected);
     return p;
 }
+/**
+ * @brief 绘制冻结的桌面、选区边框和选择提示。
+ * @param event Qt 提供的重绘事件。
+ */
 void SelectionOverlay::paintEvent(QPaintEvent *) {
     QPainter painter(this);
     const auto viewport = imageViewport();
@@ -311,7 +317,7 @@ void SelectionOverlay::paintEvent(QPaintEvent *) {
         painter.drawPixmap(viewport.topLeft(), displayPixmap);
         painter.restore();
     }
-    painter.setPen(QPen(QColor("#0bd18b"), 2));
+    painter.setPen(QPen(QColor(selectionBorderColor), selectionBorderWidth));
     const auto selection = selectionGeometry();
     if (!selected.isEmpty()) {
         const auto border = QRectF(selection).adjusted(-1, -1, 1, 1)
@@ -324,7 +330,7 @@ void SelectionOverlay::paintEvent(QPaintEvent *) {
                 {area.left(), area.center().y()}, {area.right(), area.center().y()},
                 area.bottomLeft(), {area.center().x(), area.bottom()}, area.bottomRight()};
             painter.setPen(QPen(QColor("#123c30"), 1));
-            painter.setBrush(QColor("#0bd18b"));
+            painter.setBrush(QColor(selectionBorderColor));
             for (const auto &point : handles)
                 painter.drawRect(QRectF(point - QPointF(4, 4), QSizeF(8, 8)));
             painter.setBrush(Qt::NoBrush);
@@ -392,6 +398,8 @@ void SelectionOverlay::mousePressEvent(QMouseEvent *e) {
         }
         // Clicking outside an established selection starts a new box.
         selectionReady = false;
+        if (pinButton)
+            pinButton->hide();
         hoverSelection = false;
         selected = {};
     }
@@ -658,6 +666,9 @@ void SelectionOverlay::copyCommittedSelection() {
     selectionCopyPending = false;
     QApplication::clipboard()->setImage(editing->document.original());
 }
+/**
+ * @brief 准备选区快照及即时编辑控件，未提交有效选区时跳过。
+ */
 void SelectionOverlay::prepareQuickEditor() {
     if (currentPhase != Phase::Selecting || selected.width() < 1 || selected.height() < 1)
         return;
@@ -688,8 +699,11 @@ void SelectionOverlay::prepareQuickEditor() {
         selectionBorder->setObjectName("selectionGreenBorder");
         selectionBorder->setAttribute(Qt::WA_TransparentForMouseEvents);
         selectionBorder->setAttribute(Qt::WA_NoSystemBackground);
-        selectionBorder->setStyleSheet("QFrame#selectionGreenBorder{background:transparent;"
-                                       "border:2px solid #0bd18b}");
+        const auto style = QStringLiteral("QFrame#selectionGreenBorder{"
+                                          "background:transparent;"
+                                          "border:%1px solid %2}");
+        selectionBorder->setStyleSheet(style.arg(selectionBorderWidth)
+                                            .arg(selectionBorderColor));
         connect(canvas, &Canvas::confirmRequested, this, &SelectionOverlay::confirm);
         connect(canvas, &Canvas::copyRequested, this, &SelectionOverlay::copy);
         connect(canvas, &Canvas::toolChanged, this, [this](Tool) {
@@ -735,6 +749,9 @@ void SelectionOverlay::beginQuickEditing() {
     if (selectionReady)
         showQuickCanvas();
 }
+/**
+ * @brief 创建即时编辑操作，并为选框角落准备单独的 Pin 按钮。
+ */
 void SelectionOverlay::createToolbar() {
     toolbar = new QFrame(this);
     toolbar->setObjectName("quickToolbar");
@@ -801,6 +818,22 @@ void SelectionOverlay::createToolbar() {
     confirmAction->setObjectName("quickConfirmAction");
     confirmAction->setToolTip("进入即时编辑（Enter）");
     configureIconToolbar(actions, true);
+    pinButton = new QToolButton(this);
+    pinButton->setObjectName("selectionPinButton");
+    pinButton->setAccessibleName("钉在桌面");
+    pinButton->setIcon(toolIcon(ToolIcon::Pin, true));
+    pinButton->setIconSize({19, 19});
+    pinButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    pinButton->setFixedSize(34, 34);
+    pinButton->setFocusPolicy(Qt::NoFocus);
+    pinButton->setCursor(Qt::PointingHandCursor);
+    pinButton->setToolTip("将当前画面钉在桌面并结束截图");
+    pinButton->setStyleSheet(
+        "QToolButton#selectionPinButton{background:#202328;color:#d3d9e1;"
+        "border:1px solid #3d444e;border-radius:6px;padding:3px}"
+        "QToolButton#selectionPinButton:hover{background:#153e32;"
+        "color:#e4fff4;border-color:#0bd18b}");
+    connect(pinButton, &QToolButton::clicked, this, &SelectionOverlay::pinSelection);
     auto *approval = new QWidget(toolbar);
     auto *approvalLayout = new QHBoxLayout(approval);
     auto *destination = new QLabel(approval);
@@ -879,6 +912,9 @@ void SelectionOverlay::fitToolbar() {
     toolbar->adjustSize();
     toolbar->layout()->activate();
 }
+/**
+ * @brief 让画布和操作控件随选框移动，保持 Pin 靠近右下角。
+ */
 void SelectionOverlay::positionEditor() {
     if (!canvas || !toolbar)
         return;
@@ -902,6 +938,75 @@ void SelectionOverlay::positionEditor() {
     y = qBound(8, y, qMax(8, height() - toolbar->height() - 8));
     toolbar->move(x, y);
     toolbar->raise();
+    positionPinButton(selection);
+}
+/**
+ * @brief 优先在选框右下角外侧放置图钉，避开屏幕边界和操作栏。
+ * @param selection 覆盖层坐标系中的选框矩形。
+ */
+void SelectionOverlay::positionPinButton(QRect selection) {
+    if (!pinButton)
+        return;
+    const bool ready = (selectionReady || currentPhase == Phase::QuickEditing) &&
+                       !selection.isEmpty() && !finalized;
+    pinButton->setVisible(ready);
+    if (!ready)
+        return;
+
+    constexpr int gap = 7;
+    const int w = pinButton->width();
+    const int h = pinButton->height();
+    const int x = qBound(0, selection.right() + 1 - w, qMax(0, width() - w));
+    const int y = qBound(0, selection.bottom() + 1 - h, qMax(0, height() - h));
+    const QRect bar = toolbar->geometry();
+    // 小选框下方常被工具栏占用，允许沿右边界放在外侧。
+    const QPoint choices[]{
+        {selection.right() + gap, y},
+        {x, selection.bottom() + gap},
+        {x, qMax(selection.bottom(), bar.bottom()) + gap},
+        {selection.left() - w - gap, y},
+        {x, selection.top() - h - gap},
+    };
+    for (const auto &pos : choices) {
+        const QRect button(pos, pinButton->size());
+        if (rect().contains(button) && !selection.intersects(button) &&
+            !bar.intersects(button)) {
+            pinButton->move(pos);
+            pinButton->raise();
+            return;
+        }
+    }
+
+    // 全屏选区可能没有外侧空白，仍须保留独立可点击的入口。
+    const int aboveBar = bar.top() - h - gap;
+    pinButton->move(x, aboveBar >= 0 ? aboveBar : qMin(height() - h,
+                                                      bar.bottom() + gap));
+    pinButton->raise();
+}
+/**
+ * @brief 完成当前截图，把已合成的图像和文字交给独立 Pin 窗口。
+ */
+void SelectionOverlay::pinSelection() {
+    if (finalized || !canvas ||
+        (!selectionReady && currentPhase != Phase::QuickEditing))
+        return;
+    canvas->finishTextEdit(true);
+    auto *output = screen();
+    const auto selection = selectionGeometry();
+    QPoint origin = mapToGlobal(selection.topLeft());
+    // Wayland 全屏覆盖层的输出原点来自屏幕，窗口全局位置不可靠。
+    if (output && QGuiApplication::platformName().startsWith("wayland"))
+        origin = output->geometry().topLeft() + selection.topLeft();
+    auto *pin = new PinWindow(editing->document, output,
+                              QRect(origin, selection.size()));
+    finalized = true;
+    currentPhase = Phase::Pinned;
+    // 正在运行的截图任务属于原会话，浮窗只接收点击时已完成的画面。
+    editing->cancel();
+    hide();
+    emit pinned();
+    close();
+    pin->show();
 }
 void SelectionOverlay::runOcr(bool thenTranslate) {
     if (!canvas)

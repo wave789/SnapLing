@@ -9,6 +9,7 @@ struct TranslationTextLine {
 struct TextFit {
     QRectF box;
     QFont font;
+    QColor foreground; // 原文字色可辨认时，用于保留标题和说明的对比度。
     QString text;
     QVector<TranslationTextLine> lines;
     bool overflow = false;
@@ -25,8 +26,13 @@ class BasicImageProcessor final : public IImageProcessor {
     QColor cover(QPainter &, const QImage &, QRect, bool panel) const override;
 };
 bool rendersTranslation(const TranslationUnit &unit);
-TextFit fitTranslation(QString text, QRectF box, QSize imageSize, int requestedSize = 0);
-void drawTranslations(QPainter &p, const QImage &source, const QVector<TranslationUnit> &units, bool panel);
+TextFit fitTranslation(const QString &text, QRectF box, QSize imageSize,
+                       int requestedSize = 0, QRectF available = {});
+QVector<TextFit> layoutTranslations(const QImage &source,
+                                    const QVector<TranslationUnit> &units,
+                                    const QVector<OcrLine> &ocr);
+void drawTranslations(QPainter &p, const QImage &source,
+                      const QVector<TextFit> &layouts, bool panel);
 QImage redactPixels(const QImage &image, QRect rect, int block, bool blur);
 QStringList decodeQr(const QImage &image, QString &error);
 } // namespace SnapLing

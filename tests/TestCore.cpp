@@ -12,6 +12,7 @@
 #include "settings/Settings.h"
 #include "translation/TranslationProvider.h"
 #include "ui/EditorWindow.h"
+#include "ui/PinWindow.h"
 #include "ui/SettingsDialog.h"
 #include "ui/ToolIcons.h"
 #ifndef Q_OS_WIN
@@ -20,6 +21,7 @@
 #include <QAction>
 #include <QCryptographicHash>
 #include <QComboBox>
+#include <QClipboard>
 #include <QDialogButtonBox>
 #include <QBuffer>
 #include <QDataStream>
@@ -815,6 +817,211 @@ class TestCore : public QObject {
         QVERIFY(doc.exportImage(tmp.filePath("translated.png"), error));
         QCOMPARE(QImage(tmp.filePath("translated.png")).convertToFormat(QImage::Format_ARGB32_Premultiplied),
                  doc.render());
+    }
+    /**
+     * @brief 验证设置页中含路径的说明参与翻译，长标题优先在同行排下。
+     *
+     * 用带留白的 OCR 框重建截图，检查字号、邻行和右侧文字的边界。
+     */
+    void settingsScreenshotTranslationLayout() {
+        const QVector<OcrLine> ocr{
+            {"title", "Jump to Next Diff on Accept", {10, 12, 205, 25}, {}, .99},
+            {"body", "File paths and glob patterns agents can read without approval",
+             {10, 40, 420, 22}, {}, .99},
+            {"hint", "Add paths or globs (for example, /tmp/*)",
+             {21, 100, 270, 20}, {}, .99},
+            {"path", "/tmp/*", {21, 145, 80, 20}, {}, .99},
+            {"right", "启用", {433, 12, 40, 25}, {}, .99}};
+        auto candidates = translationUnits(ocr, "简体中文", true);
+        QCOMPARE(candidates.size(), 3);
+        QCOMPARE(candidates[1].id, QString("body"));
+        QCOMPARE(candidates[2].id, QString("hint"));
+        QImage image(485, 170, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        {
+            QPainter painter(&image);
+            QFont font("Noto Sans CJK SC");
+            font.setPixelSize(16);
+            painter.setFont(font);
+            painter.setPen(QColor("#3b3b3b"));
+            painter.drawText(12, 30, ocr[0].text);
+            painter.drawText(12, 57, ocr[1].text);
+            painter.drawText(435, 30, ocr[4].text);
+        }
+        auto title = candidates.first();
+        title.status = "done";
+        title.target = "接受更改后自动跳转到下一个差异，并保持编辑器焦点";
+        const auto layouts = layoutTranslations(image, {title}, ocr);
+        const auto &fit = layouts.first();
+        QVERIFY(!fit.overflow);
+        QCOMPARE(fit.lines.size(), 1);
+        QVERIFY(fit.font.pixelSize() >= 12);
+        QVERIFY(fit.font.pixelSize() < ocr[0].box.height());
+        QCOMPARE(fit.foreground, QColor("#3b3b3b"));
+        QVERIFY(fit.box.width() > ocr[0].box.width());
+        QVERIFY(fit.box.bottom() < ocr[1].box.top());
+        QVERIFY(fit.box.right() < ocr[4].box.left());
+
+        auto rendered = image;
+        {
+            QPainter painter(&rendered);
+            drawTranslations(painter, image, layouts, false);
+        }
+        QVERIFY(rendered != image);
+        for (const auto index : {1, 4}) {
+            const auto box = ocr[index].box.toAlignedRect();
+            QCOMPARE(rendered.copy(box), image.copy(box));
+        }
+    }
+    /** @brief 分别验证显示原文和显示译文的钉图。 */
+    void pinShowsSelectableSnapshot_data() {
+        QTest::addColumn<bool>("translated");
+        QTest::newRow("ocr") << false;
+        QTest::newRow("translated") << true;
+    }
+    /**
+     * @brief 验证缩放后的钉图边框、图片复制和可见文字选取。
+     *
+     * 使用旋转过的文档验证坐标变换，并检查打码的文字不进入选区。
+     */
+    void pinShowsSelectableSnapshot() {
+        QFETCH(bool, translated);
+        const auto appId = QGuiApplication::desktopFileName();
+        QGuiApplication::setDesktopFileName("io.snapling.SnapLing");
+        const auto restore = qScopeGuard([appId] {
+            QGuiApplication::setDesktopFileName(appId);
+        });
+        QPointer<PinWindow> pin;
+        QVector<OcrLine> visible;
+        QImage image;
+        QTransform transform;
+        {
+            QImage source(310, 172, QImage::Format_RGB32);
+            source.fill(Qt::white);
+            Document doc(source);
+            doc.change([translated](auto &state) {
+                state.crop = {10, 15, 280, 125};
+                state.rotation = 90;
+                state.ocr = {
+                    {"title", "甲乙丙丁", {30, 28, 100, 22}, {}, .99, 0},
+                    {"other", "Second row", {30, 70, 125, 22}, {}, .99, 1},
+                    {"private", "Redacted words", {40, 105, 140, 22}, {}, .99, 2}};
+                state.translationMode = translated ? 1 : 0;
+                state.translations = {{"title", "甲乙丙丁", "春夏秋冬", "中文",
+                                       "done", state.ocr[0].box, 18}};
+                Annotation mosaic;
+                mosaic.tool = Tool::Mosaic;
+                mosaic.points = {{36, 102}, {190, 132}};
+                state.annotations << mosaic;
+            });
+            image = doc.render(-1, &visible);
+            transform = doc.imageTransform();
+            pin = new PinWindow(doc, nullptr, QRect(QPoint(143, 91), image.size()));
+        }
+        const auto close = qScopeGuard([&pin] {
+            if (pin)
+                pin->close();
+        });
+        QCOMPARE(visible.size(), 2);
+        TextLayout layout;
+        layout.setLines(visible);
+        const auto chars = layout.characterBoxes(0);
+        QCOMPARE(chars.size(), 4);
+        pin->show();
+        QVERIFY(QTest::qWaitForWindowExposed(pin));
+        QVERIFY(pin->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+        // 先让原始大小映射到合成器，再逐步检验每次缩放提交。
+        QTest::qWait(80);
+        const auto before = pin->size();
+        const auto center = pin->rect().center();
+        QWheelEvent wheel(center, pin->mapToGlobal(center), {}, {0, 120},
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(pin, &wheel);
+        QTest::qWait(80);
+        QVERIFY(pin->width() > before.width());
+        const auto wheelSize = pin->size();
+        const auto edge = QPoint(pin->width() - 2, pin->height() / 2);
+        const auto expanded = edge + QPoint(34, 0);
+        QTest::mousePress(pin, Qt::LeftButton, Qt::NoModifier, edge);
+        QTest::mouseMove(pin, expanded);
+        QTest::mouseRelease(pin, Qt::LeftButton, Qt::NoModifier, expanded);
+        QTest::qWait(80);
+        QVERIFY(pin->width() > wheelSize.width());
+        const auto enlarged = pin->size();
+        const auto corner = QPoint(pin->width() - 2, pin->height() - 2);
+        const auto smaller = corner - QPoint(18, 38);
+        QTest::mousePress(pin, Qt::LeftButton, Qt::NoModifier, corner);
+        QTest::mouseMove(pin, smaller);
+        QTest::mouseRelease(pin, Qt::LeftButton, Qt::NoModifier, smaller);
+        QVERIFY(pin->width() < enlarged.width());
+        // 等待合成器处理尺寸提交，避免只验证到应用的临时几何。
+        QTest::qWait(80);
+        QVERIFY(pin->width() < enlarged.width());
+        // 绿色边框应随尺寸变化，复制图片时只取截图快照。
+        const auto preview = pin->grab().toImage();
+        const int right = preview.width() - 1;
+        const int bottom = preview.height() - 1;
+        const QColor green("#0bd18b");
+        const QPoint sides[]{{right / 2, 0}, {right / 2, bottom},
+                             {0, bottom / 2}, {right, bottom / 2}};
+        for (const auto &side : sides)
+            QCOMPARE(preview.pixelColor(side), green);
+        QTest::keyClick(pin, Qt::Key_C, Qt::ControlModifier);
+        const auto copied = QApplication::clipboard()->image();
+        QCOMPARE(copied.convertToFormat(QImage::Format_ARGB32),
+                 image.convertToFormat(QImage::Format_ARGB32));
+        const qreal scale = qMin(qreal(pin->width()) / image.width(),
+                                 qreal(pin->height()) / image.height());
+        QVERIFY(qAbs(pin->height() - scale * image.height()) <= 1);
+        QVERIFY(qAbs(pin->width() - scale * image.width()) <= 1);
+        const QPointF offset((pin->width() - image.width() * scale) / 2,
+                             (pin->height() - image.height() * scale) / 2);
+        const QPointF start = transform.map(chars[1].center()) * scale + offset;
+        const auto from = start.toPoint();
+        const auto to = (transform.map(chars[2].center()) * scale + offset).toPoint();
+        QTest::mousePress(pin, Qt::LeftButton, Qt::NoModifier, from);
+        QTest::mouseMove(pin, to);
+        QTest::mouseRelease(pin, Qt::LeftButton, Qt::NoModifier, to);
+        QTest::keyClick(pin, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QApplication::clipboard()->text(), translated ? "夏秋" : "乙丙");
+        QTest::keyClick(pin, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(pin, Qt::Key_C, Qt::ControlModifier);
+        const QString all = translated ? "春夏秋冬\nSecond row" : "甲乙丙丁\nSecond row";
+        QCOMPARE(QApplication::clipboard()->text(), all);
+    }
+    /**
+     * @brief 钉图在没有缓存结果时独立运行 PaddleOCR，并可复制识别结果。
+     */
+    void pinRecognizesUnprocessedImage() {
+#ifndef Q_OS_WIN
+        const auto launcher = RapidOcr::launcher(RapidOcr::Profile::Paddle);
+        if (!QFileInfo(launcher).isExecutable())
+            QSKIP("此测试需要内置 PaddleOCR 运行时");
+        QImage image(520, 118, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        {
+            QPainter painter(&image);
+            QFont font("Noto Sans CJK SC");
+            font.setPixelSize(42);
+            painter.setFont(font);
+            painter.drawText(28, 74, "Hello SnapLing 123");
+        }
+        const Document document(image);
+        QPointer<PinWindow> pin = new PinWindow(document);
+        const auto close = qScopeGuard([&pin] {
+            if (pin)
+                pin->close();
+        });
+        pin->show();
+        auto canCopy = [&] {
+            QTest::keyClick(pin, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClick(pin, Qt::Key_C, Qt::ControlModifier);
+            return QApplication::clipboard()->text().contains("Hello");
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(canCopy(), 15000);
+#else
+        QSKIP("PaddleOCR 运行时随 Linux 版本提供");
+#endif
     }
     void overflowCannotSilentlyExport() {
         QTemporaryDir tmp;

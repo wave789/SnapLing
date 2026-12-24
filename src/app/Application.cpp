@@ -2,6 +2,7 @@
 #include "history/HistoryStore.h"
 #include "selection/SelectionOverlay.h"
 #include "ui/EditorWindow.h"
+#include "ui/PinWindow.h"
 #include "ui/SettingsDialog.h"
 #include <QInputDialog>
 #include <QJsonObject>
@@ -591,11 +592,17 @@ bool Application::finishConsent() {
         consentWindow->hide();
     return wasVisible;
 }
+/**
+ * @brief 暂时收起截图工具窗口，保留独立钉图的原有窗口状态。
+ * @param mainWasVisible 主窗口在触发截图前是否可见。
+ */
 void Application::prepareDesktopCapture(bool mainWasVisible) {
     bool ownVisible = finishConsent() || mainWasVisible;
     status->setText("正在获取桌面截图…");
+    // 钉图隐藏后再显示会在 Wayland 中重新映射并触发窗口定位。
     for (auto *w : QApplication::topLevelWidgets())
-        if (w->isVisible() && w->windowType() != Qt::Popup) {
+        if (w->isVisible() && w->windowType() != Qt::Popup &&
+            !qobject_cast<PinWindow *>(w)) {
             ownVisible = true;
             if (w != &main)
                 hiddenWindows << w;
@@ -731,6 +738,13 @@ void Application::showCaptureOverlays(CaptureFrame frame) {
             capturing = false;
             restoreWindows();
             edit(std::move(session));
+        });
+        // 钉图完成整个截图流程，独立浮窗由用户单独关闭。
+        connect(overlay, &SelectionOverlay::pinned, this, [this, overlay] {
+            closeCaptureOverlays(overlay);
+            captureOverlays.clear();
+            capturing = false;
+            restoreWindows();
         });
         connect(overlay, &SelectionOverlay::quickEditingStarted, this, [this, overlay] {
             closeCaptureOverlays(overlay);

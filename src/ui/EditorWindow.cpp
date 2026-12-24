@@ -141,7 +141,12 @@ EditorWindow::EditorWindow(std::shared_ptr<EditorSession> session)
         if (!savedPath.isEmpty())
             QApplication::clipboard()->setText(savedPath);
     });
-    outputAction("钉在桌面", [this] { new PinWindow(doc.render()); })
+    outputAction("钉在桌面", [this] {
+        // 与选框使用相同的图像与文字快照，提交尚在输入的标注。
+        canvas->finishTextEdit(true);
+        auto *pin = new PinWindow(doc, screen());
+        pin->show();
+    })
         ->setToolTip("将当前图片钉为独立浮窗；置顶效果取决于桌面环境。");
     outputAction("二维码识别", [this] {
         QString error;

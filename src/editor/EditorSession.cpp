@@ -57,6 +57,7 @@ void EditorSession::initialize() {
 /**
  * @brief 把供应商结果接入文档，并记录生成当前译文的供应商和模型。
  * @param engine 生命周期与会话一致的翻译供应商。
+ * @details 用与预览和导出相同的排版计算无法就地放入的译文。
  */
 void EditorSession::connectTranslationProvider(ITranslationProvider &engine) {
     connect(&engine, &ITranslationProvider::completed, this, [this](auto units, qint64 ms) {
@@ -65,11 +66,12 @@ void EditorSession::connectTranslationProvider(ITranslationProvider &engine) {
             return;
         if (!sourceUnchanged())
             return;
+        const auto layouts = layoutTranslations(document.original(), units,
+                                                document.state().ocr);
         int overflow = 0;
-        for (auto &unit : units) {
-            unit.overflow = rendersTranslation(unit) &&
-                            fitTranslation(unit.target, unit.box, document.original().size(), unit.fontSize).overflow;
-            overflow += unit.overflow;
+        for (qsizetype i = 0; i < units.size(); ++i) {
+            units[i].overflow = layouts[i].overflow;
+            overflow += units[i].overflow;
         }
         lastTranslationProvider = requestConfig.credentialName();
         lastTranslationModel = requestConfig.model;
@@ -77,11 +79,12 @@ void EditorSession::connectTranslationProvider(ITranslationProvider &engine) {
             state.translations = units;
             state.translationMode = 1;
         });
-        notify(QString("翻译完成，%1 ms。保留 %2 个原文区域（路径、同语言或识别存疑）。%3")
-                   .arg(ms).arg(preservedLines)
-                   .arg(overflow ? QString("%1 个译文在保持 OCR 字号后仍无法放入可用图像区域，已保留原文。")
-                                       .arg(overflow)
-                                 : "译文保持 OCR 估算字号，可继续标注或进入高级编辑器。"));
+        auto message = QString("翻译完成，%1 ms。%2 个文字块按原文保留。")
+                           .arg(ms)
+                           .arg(preservedLines);
+        if (overflow)
+            message += QString(" %1 个译文因附近空间不足，已保留原文。").arg(overflow);
+        notify(message);
         qInfo("translation_ms=%lld", ms);
     });
     connect(&engine, &ITranslationProvider::failed, this, [this](QString error) {

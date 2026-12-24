@@ -160,6 +160,9 @@ class TestTranslationScreenshot : public QObject {
         QTest::newRow("light-auto") << false << false;
         QTest::newRow("light-panel") << false << true;
     }
+    /**
+     * @brief 验证深浅背景中的译文覆盖只发生在共享排版划出的区域。
+     */
     void boundedRendering() {
         QFETCH(bool, dark);
         QFETCH(bool, panel);
@@ -181,16 +184,18 @@ class TestTranslationScreenshot : public QObject {
             state.translations = {{"a", "Open project", "打开项目", "中文", "done", box, 16},
                                   {"b", "minimind", "minimind", "中文", "done", {20, 74, 100, 20}, 16}};
         });
-        const auto fit = fitTranslation("打开项目", box, image.size(), 16);
+        const auto layouts = layoutTranslations(image, document.state().translations,
+                                                document.state().ocr);
+        const auto &fit = layouts.first();
         QVERIFY(!fit.overflow);
-        QCOMPARE(fit.box, box);
-        QVERIFY(fit.font.pixelSize() >= 14);
+        QVERIFY(fit.box.contains(box));
+        QVERIFY(fit.font.pixelSize() >= 8);
         const auto rendered = document.render();
         int changed = 0, textPixels = 0;
         for (int y = 0; y < rendered.height(); ++y)
             for (int x = 0; x < rendered.width(); ++x) {
                 const auto pixel = rendered.pixelColor(x, y);
-                if (!box.contains(QPointF(x, y)))
+                if (!fit.box.toAlignedRect().contains(x, y))
                     QCOMPARE(pixel, image.pixelColor(x, y));
                 else {
                     changed += pixel != image.pixelColor(x, y);
@@ -209,6 +214,9 @@ class TestTranslationScreenshot : public QObject {
         QString error;
         QVERIFY(!document.exportImage(files.filePath("overflow.png"), error));
     }
+    /**
+     * @brief 验证深色菜单从翻译请求到 PNG 输出均使用同一组排版边界。
+     */
     void darkMenuTranslationAndPng() {
         QTemporaryDir files;
         Settings settings(files.filePath("settings.ini"));
@@ -257,11 +265,14 @@ class TestTranslationScreenshot : public QObject {
             QVERIFY(block.toObject()["text"].toString().compare("SnapLing", Qt::CaseInsensitive) != 0);
         }
         QRegion changedRegions;
-        for (const auto &unit : session.document.state().translations) {
+        const auto &state = session.document.state();
+        const auto layouts = layoutTranslations(image, state.translations, state.ocr);
+        for (qsizetype i = 0; i < layouts.size(); ++i) {
+            const auto &unit = state.translations[i];
+            const auto &fit = layouts[i];
             QVERIFY(!unit.overflow);
             QVERIFY(unit.box.width() < 500);
-            const auto fit = fitTranslation(unit.target, unit.box, image.size(), unit.fontSize);
-            QCOMPARE(fit.font.pixelSize(), unit.fontSize);
+            QVERIFY(fit.font.pixelSize() <= unit.fontSize);
             QVERIFY(fit.box.contains(unit.box));
             changedRegions += fit.box.toAlignedRect();
         }

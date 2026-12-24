@@ -49,142 +49,198 @@ bool rendersTranslation(const TranslationUnit &unit) {
     return unit.status == "done" && !unit.target.trimmed().isEmpty() &&
            unit.target.trimmed() != unit.source.trimmed();
 }
-TextFit fitTranslation(QString text, QRectF box, QSize size, int requested) {
-    TextFit f;
-    f.text = std::move(text);
-    f.box = box.intersected(QRectF(QPointF(0, 0), size));
-    f.font = QFont("Noto Sans CJK SC");
-    const int maximum = requested > 0 ? qBound(8, requested, 96) : qBound(8, qRound(box.height()), 64);
-    auto layoutText = f.text;
+/**
+ * @brief 在原行和可用空白内排版，优先利用同行宽度，必要时有限缩小。
+ * @param text 已翻译的文本，可包含换行。
+ * @param box OCR 的原文像素框。
+ * @param size 原图的像素尺寸。
+ * @param requested 首选像素字号，非正值时由原框高度估算。
+ * @param available 含原框的可用范围，空框表示可用至图像右下边缘。
+ * @return 可同时用于预览和导出的排版，无法容纳时标记 overflow。
+ */
+TextFit fitTranslation(const QString &text, QRectF box, QSize size, int requested,
+                       QRectF available) {
+    const QRectF imageRect(QPointF(0, 0), size);
+    const auto original = box.intersected(imageRect);
+    if (available.isEmpty())
+        available = QRectF(original.topLeft(), imageRect.bottomRight());
+    available = available.intersected(imageRect);
+    TextFit fit;
+    fit.box = original;
+    fit.font = QFont("Noto Sans CJK SC");
+    fit.text = text;
+    if (original.isEmpty()) {
+        fit.overflow = true;
+        return fit;
+    }
+    auto layoutText = text;
     layoutText.replace("\r\n", "\n");
     layoutText.replace('\n', QChar::LineSeparator);
-    auto fits = [&](int px) {
-        f.font.setPixelSize(px);
-        f.lines.clear();
-        const auto content = f.box.adjusted(1, 0, -1, 0);
-        if (content.isEmpty())
-            return false;
-        QFontMetricsF fm(f.font);
-        QTextLayout layout(layoutText, f.font);
+
+    const int estimate = requested > 0 ? requested : qRound(box.height());
+    const int preferred = qBound(8, estimate, 96);
+    const int minimum = qMax(8, qCeil(preferred * .8));
+    for (int px = preferred; px >= minimum && available.width() > 2; --px) {
+        fit.font.setPixelSize(px);
+        fit.lines.clear();
+        QFontMetricsF metrics(fit.font);
+        QTextLayout layout(layoutText, fit.font);
         QTextOption option;
         option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
         layout.setTextOption(option);
         layout.beginLayout();
         QRectF ink;
         qreal y = 0;
-        bool complete = true;
         while (true) {
             auto line = layout.createLine();
             if (!line.isValid())
                 break;
-            line.setLineWidth(content.width());
+            line.setLineWidth(available.width() - 2);
             auto value = layoutText.mid(line.textStart(), line.textLength());
             value.remove(QChar::LineSeparator);
             const QPointF baseline(0, y + line.ascent());
-            ink = ink.united(fm.tightBoundingRect(value).translated(baseline));
-            f.lines << TranslationTextLine{value, baseline};
+            ink = ink.united(metrics.tightBoundingRect(value).translated(baseline));
+            fit.lines << TranslationTextLine{value, baseline};
             y += line.height();
-            if (ink.height() > content.height() || ink.width() > content.width()) {
-                complete = false;
+            if (ink.height() > available.height() ||
+                ink.width() > available.width() - 2)
                 break;
-            }
         }
         layout.endLayout();
-        if (!complete)
-            return false;
-        // 测量与绘制共享同一组换行和基线，按字形边界适配 OCR 的实际文字框。
-        for (auto &line : f.lines)
-            line.baseline += content.topLeft() - ink.topLeft();
-        return true;
-    };
-    if (fits(maximum))
-        return f;
+        if (ink.isEmpty() || ink.height() > available.height() ||
+            ink.width() > available.width() - 2)
+            continue;
 
-    // OCR line boxes can be only a few pixels taller than the glyph ink box.
-    // Keep the inferred font size and expand downward before considering overflow.
-    const auto original = f.box;
-    const int minimumHeight = qCeil(original.height()) + 1;
-    const int maximumHeight = qFloor(size.height() - original.top());
-    int low = minimumHeight, high = maximumHeight, fittedHeight = -1;
-    while (low <= high) {
-        const int middle = low + (high - low) / 2;
-        f.box = QRectF(original.topLeft(), QSizeF(original.width(), middle))
-                    .intersected(QRectF(QPointF(0, 0), size));
-        if (fits(maximum)) {
-            fittedHeight = middle;
-            high = middle - 1;
-        } else {
-            low = middle + 1;
-        }
+        // 只涂盖原框和实际使用的空白，避免把整行背景一起覆盖。
+        fit.box.setWidth(qMax(original.width(), ink.width() + 2));
+        fit.box.setHeight(qMax(original.height(), ink.height()));
+        const auto offset = original.topLeft() +
+                            QPointF(1, (fit.box.height() - ink.height()) / 2) -
+                            ink.topLeft();
+        for (auto &line : fit.lines)
+            line.baseline += offset;
+        return fit;
     }
-    if (fittedHeight >= 0) {
-        f.box = QRectF(original.topLeft(), QSizeF(original.width(), fittedHeight))
-                    .intersected(QRectF(QPointF(0, 0), size));
-        if (fits(maximum))
-            return f;
-    }
-    // A translated line is often wider than the tight OCR rectangle. Preserve
-    // the inferred font size and search for the minimum width using the row's
-    // available horizontal space.
-    auto fitWidthAtOriginalHeight = [&](qreal x, qreal maximumWidth) {
-        if (maximumWidth <= original.width())
-            return QRectF{};
-        f.box = QRectF(x, original.top(), maximumWidth, original.height())
-                    .intersected(QRectF(QPointF(0, 0), size));
-        if (!fits(maximum))
-            return QRectF{};
-        int left = qCeil(original.width()) + 1;
-        int right = qFloor(maximumWidth);
-        int best = right;
-        while (left <= right) {
-            const int middle = left + (right - left) / 2;
-            f.box = QRectF(x, original.top(), middle, original.height())
-                        .intersected(QRectF(QPointF(0, 0), size));
-            if (fits(maximum)) {
-                best = middle;
-                right = middle - 1;
-            } else {
-                left = middle + 1;
+    fit.lines.clear();
+    fit.overflow = true;
+    return fit;
+}
+
+/**
+ * @brief 从原图的文字墨迹估算译文字号与颜色。
+ * @param source 原始截图，用于区分前景和局部背景。
+ * @param box OCR 在原图中的行框。
+ * @param preferred OCR 预估字号，零表示使用行框高度。
+ * @param[out] foreground 可识别的原文字色，复杂背景时保持无效。
+ * @return 可读的像素字号，复杂背景使用保守的框高估计。
+ */
+static int translationFontSize(const QImage &source, QRectF box, int preferred,
+                               QColor &foreground) {
+    const auto rect = box.toAlignedRect().intersected(source.rect());
+    const int maximum = qBound(8, preferred > 0 ? preferred : rect.height(), 96);
+    const int fallback = qBound(8, qRound(rect.height() * .82), maximum);
+    if (rect.isEmpty())
+        return fallback;
+
+    bool complex = false;
+    const auto background = BasicImageProcessor().background(source, rect, complex);
+    if (complex)
+        return fallback;
+
+    const int tone = qGray(background.rgb());
+    const int minimumPixels = qMax(1, rect.width() / 160);
+    int first = -1, last = -1, strongest = 25;
+    for (int y = rect.top(); y <= rect.bottom(); ++y) {
+        int pixels = 0;
+        for (int x = rect.left(); x <= rect.right(); ++x) {
+            const auto color = source.pixel(x, y);
+            const int contrast = qAbs(qGray(color) - tone);
+            pixels += contrast >= 26;
+            if (contrast > strongest) {
+                strongest = contrast;
+                foreground = QColor::fromRgb(color);
             }
         }
-        return QRectF(x, original.top(), best, original.height())
-            .intersected(QRectF(QPointF(0, 0), size));
-    };
-    auto rightExpanded = fitWidthAtOriginalHeight(original.left(), size.width() - original.left());
-    if (!rightExpanded.isEmpty()) {
-        f.box = rightExpanded;
-        if (fits(maximum))
-            return f;
+        if (pixels >= minimumPixels) {
+            if (first < 0)
+                first = y;
+            last = y;
+        }
     }
-    auto leftExpanded = fitWidthAtOriginalHeight(0, original.right());
-    if (!leftExpanded.isEmpty()) {
-        leftExpanded.moveRight(original.right());
-        f.box = leftExpanded;
-        if (fits(maximum))
-            return f;
-    }
-    auto fullRow = QRectF(0, original.top(), size.width(), original.height())
-                       .intersected(QRectF(QPointF(0, 0), size));
-    f.box = fullRow;
-    if (fits(maximum))
-        return f;
-    auto fullAvailable = QRectF(0, original.top(), size.width(), size.height() - original.top())
-                             .intersected(QRectF(QPointF(0, 0), size));
-    f.box = fullAvailable;
-    if (fits(maximum))
-        return f;
-    // 自动排版始终限制在当前文字框；放不下时保留原文，交由用户明确调整区域。
-    f.lines.clear();
-    f.box = original;
-    f.overflow = true;
-    return f;
+    // OCR 框通常带检测留白。字形留有字面空白，字号略大于实测墨迹。
+    if (first < 0 || last - first + 1 >= rect.height())
+        return fallback;
+    return qBound(8, qRound((last - first + 1) * 1.10), maximum);
 }
-void drawTranslations(QPainter &p, const QImage &source, const QVector<TranslationUnit> &units, bool panel) {
-    BasicImageProcessor processor;
-    for (const auto &u : units) {
-        if (!rendersTranslation(u))
+
+/**
+ * @brief 将 OCR 邻行和同排相邻文字视为译文的排版边界。
+ * @param source 用于测量字体和限制坐标的原始截图。
+ * @param units 供应商已返回的译文，可包含无变化的文字。
+ * @param ocr 原图的 OCR 行，包括保持原样的文字。
+ * @return 与 units 顺序一致的排版，未替换的原文对应空框。
+ */
+QVector<TextFit> layoutTranslations(const QImage &source,
+                                    const QVector<TranslationUnit> &units,
+                                    const QVector<OcrLine> &ocr) {
+    QVector<QRectF> obstacles;
+    if (ocr.isEmpty()) {
+        for (const auto &unit : units)
+            obstacles << unit.box;
+    } else {
+        for (const auto &line : ocr)
+            obstacles << line.box;
+    }
+
+    QVector<TextFit> layouts;
+    layouts.reserve(units.size());
+    const QRectF imageRect(source.rect());
+    for (const auto &unit : units) {
+        if (!rendersTranslation(unit)) {
+            layouts.append(TextFit{});
             continue;
-        auto fit = fitTranslation(u.target, u.box, source.size(), u.fontSize);
+        }
+        const auto box = unit.box.intersected(imageRect);
+        qreal right = imageRect.right();
+        qreal bottom = imageRect.bottom();
+        // 同一排先留出右邻文字，再按可用宽度查找下方最接近的文字。
+        for (const auto &other : obstacles) {
+            const auto overlap = qMin(other.bottom(), box.bottom()) -
+                                 qMax(other.top(), box.top());
+            if (other.left() > box.left() &&
+                overlap > qMin(other.height(), box.height()) / 2)
+                right = qMin(right, qMax(box.right(), other.left() - 1));
+        }
+        for (const auto &other : obstacles)
+            if (other.top() >= box.center().y() &&
+                other.left() < right && other.right() > box.left())
+                bottom = qMin(bottom, qMax(box.bottom(), other.top() - 1));
+
+        const QRectF available(box.topLeft(), QPointF(right, bottom));
+        QColor foreground;
+        const int font = translationFontSize(source, box, unit.fontSize, foreground);
+        // 检测框有时恰好切到字形边缘，在安全空白里多遮盖一像素。
+        const auto cover = box.adjusted(0, 0, 1, 1).intersected(available);
+        auto fit = fitTranslation(unit.target, cover, source.size(), font, available);
+        fit.foreground = foreground;
+        layouts << fit;
+    }
+    return layouts;
+}
+
+/**
+ * @brief 在截图上绘制替换后的译文和未能排下的提示框。
+ * @param p 已绑定输出图像的画笔。
+ * @param source 原始截图，用于获取排版边界和背景。
+ * @param layouts layoutTranslations 计算出的排版。
+ * @param panel 启用时使用纯色译文底板。
+ */
+void drawTranslations(QPainter &p, const QImage &source,
+                      const QVector<TextFit> &layouts, bool panel) {
+    BasicImageProcessor processor;
+    for (const auto &fit : layouts) {
+        if (fit.box.isEmpty())
+            continue;
         p.save();
         p.setClipRect(fit.box, Qt::IntersectClip);
         if (fit.overflow) {
@@ -195,7 +251,11 @@ void drawTranslations(QPainter &p, const QImage &source, const QVector<Translati
             continue;
         }
         const auto bg = processor.cover(p, source, fit.box.toAlignedRect(), panel);
-        p.setPen(qGray(bg.rgb()) > 128 ? Qt::black : Qt::white);
+        const int tone = qGray(bg.rgb());
+        const bool matchSource = fit.foreground.isValid() &&
+                                 qAbs(qGray(fit.foreground.rgb()) - tone) >= 26;
+        p.setPen(matchSource ? fit.foreground : QColor(tone > 128 ? Qt::black
+                                                                 : Qt::white));
         p.setFont(fit.font);
         for (const auto &line : fit.lines)
             p.drawText(line.baseline, line.text);

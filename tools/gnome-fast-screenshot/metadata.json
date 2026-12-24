@@ -1,7 +1,7 @@
 {
   "uuid": "snapling-no-flash@snapling.local",
   "name": "SnapLing Screenshot Acceleration",
-  "description": "Accelerate screenshots and select regions inside GNOME Shell",
+  "description": "支持 GNOME 截图加速、合成器选区和钉图置顶",
   "shell-version": ["48", "49", "50"],
-  "version": 19
+  "version": 21
 }

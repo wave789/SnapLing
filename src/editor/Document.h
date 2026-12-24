@@ -63,7 +63,8 @@ class Document final : public QObject {
     bool canRedo() const {
         return !future.isEmpty();
     }
-    QImage render(int omitAnnotation = -1) const;
+    QImage render(int omitAnnotation = -1,
+                  QVector<OcrLine> *visibleText = nullptr) const;
     QTransform imageTransform() const;
     bool saveProject(QString path, QString &error) const;
     bool loadProject(QString path, QString &error);

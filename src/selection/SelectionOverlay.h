@@ -7,6 +7,7 @@
 class QFrame;
 class QLabel;
 class QComboBox;
+class QToolButton;
 namespace SnapLing {
 class Canvas;
 QImage maskedSelection(const QImage &source, const QPainterPath &path);
@@ -16,7 +17,7 @@ class SelectionOverlay final : public QWidget {
     SelectionOverlay(CaptureFrame frame, CaptureMode mode, QWidget *parent = nullptr,
                      std::shared_ptr<EditorSession> session = {}, QString activationToken = {}, bool activate = true);
     ~SelectionOverlay() override;
-    enum class Phase { Selecting, QuickEditing, AdvancedEditing, Cancelled };
+    enum class Phase { Selecting, QuickEditing, AdvancedEditing, Pinned, Cancelled };
     Phase phase() const { return currentPhase; }
     bool isSelectionReady() const { return selectionReady; }
     Canvas *canvasWidget() const { return canvas; }
@@ -42,6 +43,7 @@ class SelectionOverlay final : public QWidget {
     void selectionFinalized();
     void quickEditingStarted();
     void advancedRequested(std::shared_ptr<SnapLing::EditorSession> session);
+    void pinned();
 
   protected:
     void paintEvent(QPaintEvent *) override;
@@ -85,6 +87,8 @@ class SelectionOverlay final : public QWidget {
     void createToolbar();
     void fitToolbar();
     void positionEditor();
+    void positionPinButton(QRect selection);
+    void pinSelection();
     void copy();
     void updateDrag(QPointF point, Qt::KeyboardModifiers modifiers);
     CaptureFrame frame;
@@ -106,6 +110,7 @@ class SelectionOverlay final : public QWidget {
     Canvas *canvas = nullptr;
     QFrame *toolbar = nullptr;
     QFrame *selectionBorder = nullptr;
+    QToolButton *pinButton = nullptr;
     QLabel *statusLabel = nullptr;
     QPixmap displayPixmap;
     qint64 displayPixmapSource = -1;

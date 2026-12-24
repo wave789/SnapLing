@@ -45,10 +45,19 @@ QVector<QRectF> TextLayout::characterBoxes(int i) const {
     }
     return out;
 }
+/**
+ * @brief 查找鼠标命中的字形位置。
+ * @param point 文字布局坐标系中的点。
+ * @param nearest 拖选时可为 true，允许吸附到最近字形。
+ * @return 命中的行与字形索引，无命中时返回无效位置。
+ */
 TextPosition TextLayout::hit(QPointF point, bool nearest) const {
     TextPosition best;
     qreal distance = std::numeric_limits<qreal>::max();
     for (int i = 0; i < data.size(); ++i) {
+        // 悬停时只测量指针所在的文字行，避免整张截图反复分词。
+        if (!nearest && !data[i].box.contains(point))
+            continue;
         auto boxes = characterBoxes(i);
         for (int j = 0; j < boxes.size(); ++j) {
             auto b = boxes[j];
