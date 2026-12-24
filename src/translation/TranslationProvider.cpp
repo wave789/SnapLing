@@ -7,7 +7,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSet>
-#include <QUrlQuery>
+#include <QUrl>
 namespace SnapLing {
 OpenAiTranslationProvider::OpenAiTranslationProvider(QObject *p) : ITranslationProvider(p) {
     timeout.setSingleShot(true);
@@ -263,8 +263,16 @@ QString BaiduTranslationProvider::languageCode(QString language) {
         return "vie";
     return language.size() <= 8 ? language : QString();
 }
-bool BaiduTranslationProvider::parseResponse(const QByteArray &data, QVector<TranslationUnit> &units,
-                                              QString &error) {
+/**
+ * @brief 将百度译文按顺序写入文字块，或生成错误提示。
+ * @param data 百度接口返回的 UTF-8 JSON 正文。
+ * @param[in,out] units 当前批次的文字块，顺序与请求中的原文一致。
+ * @param[out] error 解析失败、接口报错或译文不完整时写入的提示。
+ * @return 每个文字块均取得非空译文时返回 true，否则返回 false。
+ */
+bool BaiduTranslationProvider::parseResponse(const QByteArray &data,
+                                             QVector<TranslationUnit> &units,
+                                             QString &error) {
     QJsonParseError parse;
     const auto document = QJsonDocument::fromJson(data, &parse);
     if (parse.error != QJsonParseError::NoError || !document.isObject()) {
@@ -278,7 +286,7 @@ bool BaiduTranslationProvider::parseResponse(const QByteArray &data, QVector<Tra
         if (errorCode == "52003")
             reason = "AppID 无效或未授权";
         else if (errorCode == "54001")
-            reason = "签名错误，请检查密钥";
+            reason = "签名校验失败，请核对百度 AppID 和密钥";
         else if (errorCode == "54003")
             reason = "请求过于频繁";
         else if (errorCode == "54004")
@@ -352,6 +360,13 @@ void BaiduTranslationProvider::translate(QVector<TranslationUnit> units, Provide
     timeout.start(qBound(1, activeConfig.timeoutSeconds, 600) * 1000);
     sendNext();
 }
+/**
+ * @brief 发送下一批 OCR 文字，全部完成后汇总译文。
+ *
+ * 用换行划分文字块，便于按顺序匹配译文。
+ * 先用原文签名，再编码表单，保证服务端可还原原文。
+ * 请求出错时发出 failed 信号。
+ */
 void BaiduTranslationProvider::sendNext() {
     if (cancelled || requestFailed)
         return;
@@ -379,24 +394,23 @@ void BaiduTranslationProvider::sendNext() {
     }
     const QString queryText = raw.join('\n');
     const QString salt = QString::number(QDateTime::currentMSecsSinceEpoch());
-    const auto sign = QString::fromLatin1(
+    const auto sign =
         QCryptographicHash::hash((appId + queryText + salt + secret).toUtf8(),
                                  QCryptographicHash::Md5)
-            .toHex());
-    QUrlQuery form;
-    form.addQueryItem("q", queryText);
-    form.addQueryItem("from", "auto");
-    form.addQueryItem("to", languageCode(activeConfig.targetLanguage));
-    form.addQueryItem("appid", appId);
-    form.addQueryItem("salt", salt);
-    form.addQueryItem("sign", sign);
+            .toHex();
+    const auto target = languageCode(activeConfig.targetLanguage);
+    // 逐字段编码，使表单解码能保留原文中的加号和字面 %xx。
+    const auto form = "q=" + QUrl::toPercentEncoding(queryText) +
+                      "&from=auto&to=" + QUrl::toPercentEncoding(target) +
+                      "&appid=" + QUrl::toPercentEncoding(appId) +
+                      "&salt=" + salt.toLatin1() + "&sign=" + sign;
     QNetworkRequest request(QUrl(activeConfig.baseUrl.isEmpty()
                                      ? QStringLiteral("https://fanyi-api.baidu.com/api/trans/vip/translate")
                                      : activeConfig.baseUrl));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setHeader(QNetworkRequest::ContentTypeHeader,
                       "application/x-www-form-urlencoded; charset=utf-8");
-    reply = network.post(request, form.toString(QUrl::FullyEncoded).toUtf8());
+    reply = network.post(request, form);
     auto *current = reply.data();
     connect(current, &QNetworkReply::readyRead, this, [current] {
         if (current->bytesAvailable() > 8 * 1024 * 1024)

@@ -590,6 +590,11 @@ class TestCore : public QObject {
         QTest::newRow("saved-key-after-settings-reload") << "saved";
         QTest::newRow("environment-without-saved-key") << "environment";
     }
+    /**
+     * @brief 校验三种密钥来源下的百度表单签名及多行译文顺序。
+     *
+     * 本地 HTTP 服务还原表单原文，再用测试密钥验签。
+     */
     void baiduRequestSigningAndTranslation() {
         QFETCH(QString, credentialSource);
         QTemporaryDir tmp;
@@ -616,6 +621,10 @@ class TestCore : public QObject {
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QString signatureError;
         QByteArray receivedAppId;
+        auto input = units();
+        input[0].source = "Press Ctrl+Y";
+        input[1].source = "保留 %2B、%20 & a=b";
+        const auto expectedQuery = input[0].source + '\n' + input[1].source;
         connect(&server, &QTcpServer::newConnection, this, [&] {
             auto *socket = server.nextPendingConnection();
             socket->setProperty("request", QByteArray{});
@@ -632,8 +641,9 @@ class TestCore : public QObject {
                 if (!match.hasMatch() || bytes.size() < boundary + 4 + match.captured(1).toInt())
                     return;
                 socket->setProperty("responded", true);
-                const auto body = bytes.mid(boundary + 4, match.captured(1).toInt());
-                const QUrlQuery form(QString::fromUtf8(body));
+                auto body = bytes.mid(boundary + 4, match.captured(1).toInt());
+                // 表单先把加号还原为空格，再解码百分号转义。
+                const QUrlQuery form(QString::fromUtf8(body.replace("+", "%20")));
                 receivedAppId = form.queryItemValue("appid", QUrl::FullyDecoded).toUtf8();
                 const auto query = form.queryItemValue("q", QUrl::FullyDecoded);
                 const auto salt = form.queryItemValue("salt", QUrl::FullyDecoded);
@@ -642,11 +652,13 @@ class TestCore : public QObject {
                     QCryptographicHash::hash(("app-id" + query + salt + "secret-key").toUtf8(),
                                              QCryptographicHash::Md5)
                         .toHex());
-                if (query != "Hello\nWorld" || form.queryItemValue("from") != "auto" ||
+                if (query != expectedQuery || form.queryItemValue("from") != "auto" ||
                     form.queryItemValue("to") != "zh" || sign != expected)
-                    signatureError = "Bad Baidu form: " + query + " / " + sign;
-                const auto response = QByteArray(
-                    R"({"from":"en","to":"zh","trans_result":[{"src":"Hello","dst":"你好"},{"src":"World","dst":"世界"}]})");
+                    signatureError = "Unexpected form or signature for q: " + query;
+                const QByteArray response =
+                    signatureError.isEmpty()
+                        ? R"({"trans_result":[{"dst":"你好"},{"dst":"世界"}]})"
+                        : R"({"error_code":"54001","error_msg":"Invalid Sign"})";
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                               QByteArray::number(response.size()) + "\r\nConnection: close\r\n\r\n" + response);
                 socket->disconnectFromHost();
@@ -671,10 +683,11 @@ class TestCore : public QObject {
         BaiduTranslationProvider provider;
         QSignalSpy done(&provider, &ITranslationProvider::completed);
         QSignalSpy errors(&provider, &ITranslationProvider::failed);
-        provider.translate(units(), config);
+        provider.translate(input, config);
         QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty() || !errors.isEmpty(), 5000);
-        QVERIFY2(errors.isEmpty(), errors.isEmpty() ? "" : qPrintable(errors.first().first().toString()));
         QVERIFY2(signatureError.isEmpty(), qPrintable(signatureError));
+        QVERIFY2(errors.isEmpty(),
+                 qPrintable(errors.value(0).value(0).toString()));
         QCOMPARE(receivedAppId, QByteArray("app-id"));
         const auto translated = qvariant_cast<QVector<TranslationUnit>>(done.first().first());
         QCOMPARE(translated.size(), 2);
