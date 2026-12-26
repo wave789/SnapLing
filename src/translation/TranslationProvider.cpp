@@ -217,8 +217,15 @@ void OpenAiTranslationProvider::translate(QVector<TranslationUnit> units,
         emit completed(units, timer->elapsed());
     });
 }
-BaiduTranslationProvider::BaiduTranslationProvider(QObject *p) : ITranslationProvider(p) {
+/**
+ * @brief 初始化整轮超时计时器及拆批重试的调度计时器。
+ * @param p 可选的 Qt 父对象。
+ */
+BaiduTranslationProvider::BaiduTranslationProvider(QObject *p)
+    : ITranslationProvider(p) {
     timeout.setSingleShot(true);
+    retryDelay.setSingleShot(true);
+    connect(&retryDelay, &QTimer::timeout, this, &BaiduTranslationProvider::sendNext);
     connect(&timeout, &QTimer::timeout, this, [this] {
         if (reply) {
             reply->setProperty("timedOut", true);
@@ -263,15 +270,63 @@ QString BaiduTranslationProvider::languageCode(QString language) {
     return language.size() <= 8 ? language : QString();
 }
 /**
- * @brief 将百度译文按顺序写入文字块，或生成错误提示。
+ * @brief 生成用于对齐的原文键，允许供应商增删分段边缘的空白。
+ * @param text 请求原文或返回的源文本。
+ * @return 忽略空白的原文，保留其余字符及顺序。
+ */
+static QString baiduSourceKey(const QString &text) {
+    QString key;
+    key.reserve(text.size());
+    for (auto ch : text)
+        if (!ch.isSpace())
+            key += ch;
+    return key;
+}
+
+/**
+ * @brief 按照返回的原文逐段对齐 OCR 文字块。
+ * @param units 当前批次的原始文字块，顺序与发出的请求一致。
+ * @param sources 响应的原文段，已移除匹配时可以忽略的空白。
+ * @param targets 响应的译文段，与 sources 一一对应。
+ * @return 每块的译文。边界不完整或有剩余段时返回空列表。
+ */
+static QStringList alignBaiduTargets(const QVector<TranslationUnit> &units,
+                                      const QStringList &sources,
+                                      const QStringList &targets) {
+    QStringList aligned;
+    qsizetype next = 0;
+    for (const auto &unit : units) {
+        const auto key = baiduSourceKey(unit.source);
+        QStringView remaining(key);
+        QStringList parts;
+        // 一条 OCR 原文可以拆成多段，只有完整匹配才把译文写回这一框。
+        while (!remaining.isEmpty() && next < sources.size()) {
+            const auto &source = sources[next];
+            if (source.isEmpty() || !remaining.startsWith(source))
+                return {};
+            remaining = remaining.mid(source.size());
+            parts << targets[next++];
+        }
+        if (!remaining.isEmpty() || parts.isEmpty())
+            return {};
+        aligned << parts.join(' ');
+    }
+    return next == sources.size() ? aligned : QStringList{};
+}
+
+/**
+ * @brief 验证百度响应并原子写入可对齐的译文。
  * @param data 百度接口返回的 UTF-8 JSON 正文。
  * @param[in,out] units 当前批次的文字块，顺序与请求中的原文一致。
  * @param[out] error 解析失败、接口报错或译文不完整时写入的提示。
+ * @param[out] splitBatch 可选，仅当结果可解析但分段无法对齐时设为 true。
  * @return 每个文字块均取得非空译文时返回 true，否则返回 false。
  */
 bool BaiduTranslationProvider::parseResponse(const QByteArray &data,
                                              QVector<TranslationUnit> &units,
-                                             QString &error) {
+                                             QString &error, bool *splitBatch) {
+    if (splitBatch)
+        *splitBatch = false;
     QJsonParseError parse;
     const auto document = QJsonDocument::fromJson(data, &parse);
     if (parse.error != QJsonParseError::NoError || !document.isObject()) {
@@ -302,18 +357,38 @@ bool BaiduTranslationProvider::parseResponse(const QByteArray &data,
         return false;
     }
     const auto results = object.value("trans_result").toArray();
-    if (results.size() != units.size()) {
-        error = QString("百度翻译返回了 %1 个结果，预期 %2 个").arg(results.size()).arg(units.size());
+    if (results.isEmpty() || units.isEmpty()) {
+        error = "百度翻译没有返回可用译文";
         return false;
     }
-    for (int i = 0; i < units.size(); ++i) {
-        const auto result = results[i].toObject();
+    QStringList sources, targets;
+    bool hasSource = false;
+    for (const auto &entry : results) {
+        const auto result = entry.toObject();
         const auto target = result.value("dst").toString().trimmed();
         if (target.isEmpty()) {
             error = "百度翻译返回了空译文";
             return false;
         }
-        units[i].target = target;
+        hasSource |= result.contains("src");
+        sources << baiduSourceKey(result.value("src").toString());
+        targets << target;
+    }
+    if (units.size() == 1) {
+        // 只有一个目标文字框时，服务即使拆段也没有跨框错位问题。
+        targets = {targets.join(' ')};
+    } else if (hasSource || targets.size() != units.size()) {
+        // 无 src 且数量恰好一致时，沿用旧接口的顺序约定。
+        targets = alignBaiduTargets(units, sources, targets);
+        if (targets.isEmpty()) {
+            error = "百度返回的原文分段无法与截图文字对应";
+            if (splitBatch)
+                *splitBatch = true;
+            return false;
+        }
+    }
+    for (qsizetype i = 0; i < units.size(); ++i) {
+        units[i].target = targets[i];
         units[i].status = "done";
     }
     return true;
@@ -356,10 +431,11 @@ void BaiduTranslationProvider::translate(QVector<TranslationUnit> units,
         emit failed("百度翻译接口地址无效");
         return;
     }
-    cancelled = requestFailed = false;
+    cancelled = requestFailed = usedSplitRetry = false;
     cfg.sessionKey = secret;
     allUnits = std::move(units);
     translated.clear();
+    retryBatches.clear();
     translated.reserve(allUnits.size());
     activeConfig = std::move(cfg);
     offset = 0;
@@ -367,17 +443,26 @@ void BaiduTranslationProvider::translate(QVector<TranslationUnit> units,
     timeout.start(qBound(1, activeConfig.timeoutSeconds, 600) * 1000);
     sendNext();
 }
+
+/**
+ * @brief 将文字块转换为适合用换行分批的查询行。
+ * @param text 要发送的 OCR 原文。
+ * @return 将块内换行替换为普通空格后的文字。
+ */
+static QString baiduQueryLine(QString text) {
+    return text.replace('\r', ' ').replace('\n', ' ');
+}
+
 /**
  * @brief 发送下一批 OCR 文字，全部完成后汇总译文。
  *
- * 两类百度接口均用换行区分文字块，按顺序匹配译文。
+ * 优先发送等待细分的批次，保证译文按原文字块的顺序提交。
  * 大模型接口接收 JSON 和 Bearer API Key，通用接口接收签名表单。
- * 请求出错时发出 failed 信号。
  */
 void BaiduTranslationProvider::sendNext() {
     if (cancelled || requestFailed)
         return;
-    if (offset >= allUnits.size()) {
+    if (retryBatches.isEmpty() && offset >= allUnits.size()) {
         timeout.stop();
         auto result = std::move(translated);
         allUnits.clear();
@@ -386,21 +471,36 @@ void BaiduTranslationProvider::sendNext() {
         emit completed(std::move(result), elapsed.elapsed());
         return;
     }
+    if (usedSplitRetry) {
+        // 拆批后剩余请求也按公开频率发送，防止紧接着的批次触发限流。
+        const bool largeModel =
+            activeConfig.backend == TranslationBackend::BaiduLargeModel;
+        const int interval = largeModel ? 100 : 1000;
+        const auto wait = interval - (elapsed.elapsed() - lastRequestMs);
+        if (wait > 0) {
+            retryDelay.start(int(wait));
+            return;
+        }
+    }
     const QString appId = activeConfig.appId.trimmed();
     const QString secret = activeConfig.sessionKey;
     QVector<TranslationUnit> batch;
-    QStringList raw;
-    int bytes = 0;
-    for (; offset < allUnits.size(); ++offset) {
-        auto source = allUnits[offset].source;
-        source.replace('\r', ' ').replace('\n', ' ');
-        const int encoded = QUrl::toPercentEncoding(source).size();
-        if (!batch.isEmpty() && bytes + encoded + 3 > 5000)
-            break;
-        batch << allUnits[offset];
-        raw << source;
-        bytes += encoded + 3;
+    if (!retryBatches.isEmpty()) {
+        batch = retryBatches.takeFirst();
+    } else {
+        int bytes = 0;
+        for (; offset < allUnits.size(); ++offset) {
+            const auto source = baiduQueryLine(allUnits[offset].source);
+            const int encoded = QUrl::toPercentEncoding(source).size();
+            if (!batch.isEmpty() && bytes + encoded + 3 > 5000)
+                break;
+            batch << allUnits[offset];
+            bytes += encoded + 3;
+        }
     }
+    QStringList raw;
+    for (const auto &unit : batch)
+        raw << baiduQueryLine(unit.source);
     const QString queryText = raw.join('\n');
     const auto target = languageCode(activeConfig.targetLanguage);
     QNetworkRequest request{QUrl(activeConfig.baseUrl)};
@@ -426,6 +526,7 @@ void BaiduTranslationProvider::sendNext() {
         request.setHeader(QNetworkRequest::ContentTypeHeader,
                           "application/x-www-form-urlencoded; charset=utf-8");
     }
+    lastRequestMs = elapsed.elapsed();
     reply = network.post(request, body);
     auto *current = reply.data();
     connect(current, &QNetworkReply::readyRead, this, [current] {
@@ -454,7 +555,17 @@ void BaiduTranslationProvider::sendNext() {
             return;
         }
         QString error;
-        if (!parseResponse(current->readAll(), batch, error)) {
+        bool splitBatch = false;
+        if (!parseResponse(current->readAll(), batch, error, &splitBatch)) {
+            if (splitBatch && batch.size() > 1) {
+                // 合并出多框的原文时，无法按译文猜测边界，拆成更小的请求。
+                usedSplitRetry = true;
+                const auto middle = batch.size() / 2;
+                retryBatches.prepend(batch.sliced(middle));
+                retryBatches.prepend(batch.first(middle));
+                sendNext();
+                return;
+            }
             fail(error);
             return;
         }
@@ -484,8 +595,10 @@ void BaiduTranslationProvider::fail(QString error) {
         return;
     requestFailed = true;
     timeout.stop();
+    retryDelay.stop();
     allUnits.clear();
     translated.clear();
+    retryBatches.clear();
     activeConfig.sessionKey.clear();
     emit failed(std::move(error));
 }

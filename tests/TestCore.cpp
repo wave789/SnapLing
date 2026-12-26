@@ -48,6 +48,7 @@
 #include <QWheelEvent>
 #include <QUrlQuery>
 #include <QtTest>
+#include <functional>
 using namespace SnapLing;
 class TestCore : public QObject {
     Q_OBJECT
@@ -83,26 +84,61 @@ class TestCore : public QObject {
         return {{"a", "Hello", {}, "中文", "pending", QRectF(20, 20, 100, 30)},
                 {"b", "World", {}, "中文", "pending", QRectF(20, 60, 100, 30)}};
     }
-    static void serveChat(QTcpServer &server, QJsonObject response, QByteArray &received) {
-        connect(&server, &QTcpServer::newConnection, &server, [&server, &received, response] {
+    /**
+     * @brief 为本地 HTTP 测试提供可随请求内容变化的 JSON 响应。
+     * @param server 已监听的临时服务器。
+     * @param respond 接收完整请求正文，构造该次响应的函数。
+     * @param received 可选，接收最近一次请求的标头和正文。
+     */
+    static void serveJson(QTcpServer &server,
+                          std::function<QJsonObject(const QByteArray &)> respond,
+                          QByteArray *received = nullptr) {
+        connect(&server, &QTcpServer::newConnection, &server,
+                [&server, received, respond] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::readyRead, socket, [socket, &received, response] {
-                received += socket->readAll();
-                auto boundary = received.indexOf("\r\n\r\n");
-                if (boundary < 0)
-                    return;
-                QRegularExpression length("Content-Length: ([0-9]+)",
-                                          QRegularExpression::CaseInsensitiveOption);
-                auto match = length.match(QString::fromLatin1(received.left(boundary)));
-                if (!match.hasMatch() || received.size() < boundary + 4 + match.captured(1).toInt())
-                    return;
-                auto bytes = QJsonDocument(response).toJson(QJsonDocument::Compact);
-                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                              QByteArray::number(bytes.size()) + "\r\nConnection: close\r\n\r\n" + bytes);
-                socket->disconnectFromHost();
-            });
+            connect(socket, &QTcpSocket::readyRead, socket,
+                    [socket, received, respond, request = QByteArray{},
+                     answered = false]() mutable {
+                        request += socket->readAll();
+                        const auto boundary = request.indexOf("\r\n\r\n");
+                        if (boundary < 0 || answered)
+                            return;
+                        const QRegularExpression length(
+                            "Content-Length: ([0-9]+)",
+                            QRegularExpression::CaseInsensitiveOption);
+                        const auto header =
+                            QString::fromLatin1(request.left(boundary));
+                        const auto match = length.match(header);
+                        const auto size = match.captured(1).toInt();
+                        const auto start = boundary + 4;
+                        if (!match.hasMatch() || request.size() < start + size)
+                            return;
+                        answered = true;
+                        if (received)
+                            *received = request;
+                        const auto response = respond(request.mid(start, size));
+                        const auto bytes = QJsonDocument(response)
+                                               .toJson(QJsonDocument::Compact);
+                        socket->write("HTTP/1.1 200 OK\r\n"
+                                      "Content-Type: application/json\r\n"
+                                      "Content-Length: " +
+                                      QByteArray::number(bytes.size()) +
+                                      "\r\nConnection: close\r\n\r\n" + bytes);
+                        socket->disconnectFromHost();
+                    });
             connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
         });
+    }
+    /**
+     * @brief 为现有聊天和单次请求测试返回固定的 JSON。
+     * @param server 已监听的临时服务器。
+     * @param response 固定响应。
+     * @param received 用于校验 HTTP 请求的输出缓冲区。
+     */
+    static void serveChat(QTcpServer &server, QJsonObject response,
+                          QByteArray &received) {
+        serveJson(server, [response](const QByteArray &) { return response; },
+                  &received);
     }
   private slots:
     void initTestCase() {
@@ -585,6 +621,102 @@ class TestCore : public QObject {
         QCOMPARE(BaiduTranslationProvider::languageCode("简体中文"), QString("zh"));
         QCOMPARE(BaiduTranslationProvider::languageCode("English"), QString("en"));
         QCOMPARE(BaiduTranslationProvider::languageCode("日语"), QString("jp"));
+    }
+    /**
+     * @brief 复现 20 个 OCR 文字框返回 21 条译文，校验拆段后的回填。
+     */
+    void baiduJoinsFragmentsWithinOcrBlock() {
+        QVector<TranslationUnit> input;
+        QJsonArray result;
+        QStringList expected;
+        for (int i = 0; i < 20; ++i) {
+            TranslationUnit unit;
+            unit.id = QString::number(i);
+            unit.source = QString("Settings row %1").arg(i);
+            if (i == 8) {
+                unit.source = "Configure C++. Keep ${default}.";
+                result << QJsonObject{{"src", "Configure C++."}, {"dst", "配置 C++。"}}
+                       << QJsonObject{{"src", "Keep ${default}."},
+                                      {"dst", "保留 ${default}。"}};
+                expected << "配置 C++。 保留 ${default}。";
+            } else {
+                const auto target = QString("设置项 %1").arg(i);
+                result << QJsonObject{{"src", unit.source}, {"dst", target}};
+                expected << target;
+            }
+            input << unit;
+        }
+        QCOMPARE(input.size(), 20);
+        QCOMPARE(result.size(), 21);
+        const auto response = QJsonDocument(QJsonObject{{"trans_result", result}})
+                                  .toJson(QJsonDocument::Compact);
+        QString error;
+        QVERIFY2(BaiduTranslationProvider::parseResponse(response, input, error),
+                 qPrintable(error));
+        for (qsizetype i = 0; i < input.size(); ++i) {
+            QCOMPARE(input[i].target, expected[i]);
+            QCOMPARE(input[i].status, QString("done"));
+        }
+    }
+    /** @brief 覆盖百度通用表单和大模型 JSON 两种请求。 */
+    void baiduRetriesMergedOcrBlocks_data() {
+        QTest::addColumn<bool>("largeModel");
+        QTest::newRow("general") << false;
+        QTest::newRow("large-model") << true;
+    }
+    /**
+     * @brief 同条数的译文也可能错位，验证拆批后仍按原文字框回填。
+     */
+    void baiduRetriesMergedOcrBlocks() {
+        QFETCH(bool, largeModel);
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        auto input = units();
+        input[0].source = "First part. Second part.";
+        input[1].source = "Next row.";
+        const auto combined = input[0].source + '\n' + input[1].source;
+        QStringList queries;
+        serveJson(server, [&](const QByteArray &body) {
+            const auto query = largeModel
+                                   ? QJsonDocument::fromJson(body).object()["q"]
+                                         .toString()
+                                   : QUrlQuery(QString::fromUtf8(body))
+                                         .queryItemValue("q", QUrl::FullyDecoded);
+            queries << query;
+            const QJsonObject first{{"src", "First part."}, {"dst", "第一段。"}};
+            const QJsonObject second{{"src", "Second part."}, {"dst", "第二段。"}};
+            const QJsonObject next{{"src", "Next row."}, {"dst", "下一行。"}};
+            if (query == combined) {
+                const QJsonObject merged{{"src", "Second part.\nNext row."},
+                                         {"dst", "第二段和下一行。"}};
+                return QJsonObject{{"trans_result", QJsonArray{first, merged}}};
+            }
+            if (query == input[0].source)
+                return QJsonObject{{"trans_result", QJsonArray{first, second}}};
+            if (query == input[1].source)
+                return QJsonObject{{"trans_result", QJsonArray{next}}};
+            return QJsonObject{{"error_code", "54000"}};
+        });
+        ProviderConfig config;
+        config.backend = largeModel ? TranslationBackend::BaiduLargeModel
+                                    : TranslationBackend::BaiduGeneral;
+        config.baseUrl = QString("http://127.0.0.1:%1/translate")
+                             .arg(server.serverPort());
+        config.appId = "test-app";
+        config.sessionKey = "test-key";
+        BaiduTranslationProvider provider;
+        QSignalSpy done(&provider, &ITranslationProvider::completed);
+        QSignalSpy failed(&provider, &ITranslationProvider::failed);
+        provider.translate(input, config);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size() + failed.size(), 1, 5000);
+        QVERIFY2(failed.isEmpty(), qPrintable(failed.value(0).value(0).toString()));
+        QCOMPARE(queries, (QStringList{combined, input[0].source, input[1].source}));
+        const auto output = qvariant_cast<QVector<TranslationUnit>>(done.first()[0]);
+        QCOMPARE(output.size(), 2);
+        QCOMPARE(output[0].id, input[0].id);
+        QCOMPARE(output[1].id, input[1].id);
+        QCOMPARE(output[0].target, QString("第一段。 第二段。"));
+        QCOMPARE(output[1].target, QString("下一行。"));
     }
     void baiduRequestSigningAndTranslation_data() {
         QTest::addColumn<QString>("credentialSource");

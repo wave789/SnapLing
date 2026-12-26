@@ -39,19 +39,22 @@ class BaiduTranslationProvider final : public ITranslationProvider {
     void translate(QVector<TranslationUnit>, ProviderConfig) override;
     void cancel() override;
     static QString languageCode(QString language);
-    static bool parseResponse(const QByteArray &data, QVector<TranslationUnit> &units, QString &error);
+    static bool parseResponse(const QByteArray &data, QVector<TranslationUnit> &units,
+                              QString &error, bool *splitBatch = nullptr);
 
   private:
     void sendNext();
     void fail(QString error);
     QNetworkAccessManager network;
     QPointer<QNetworkReply> reply;
-    QTimer timeout;
-    bool cancelled = false, requestFailed = false;
+    QTimer timeout, retryDelay;
+    bool cancelled = false, requestFailed = false, usedSplitRetry = false;
     QElapsedTimer elapsed;
     QVector<TranslationUnit> allUnits, translated;
+    QList<QVector<TranslationUnit>> retryBatches;
     ProviderConfig activeConfig;
     int offset = 0;
+    qint64 lastRequestMs = 0;
 };
 QVector<TranslationUnit> translationUnits(const QVector<OcrLine> &lines, QString language,
                                          bool automatic = false);

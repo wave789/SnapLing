@@ -2,7 +2,7 @@
 
 C++20 / Qt6 Widgets 截图工具。提供真实桌面捕获、非破坏性标注、图片上的离线 OCR 文字选择，以及兼容 Ollama 和 OpenAI Chat Completions 的原地翻译。
 
-当前版本为 **0.7.3**。本仓库包含可执行实现、内置 PaddleOCR 模型与运行时、自动化测试和打包工具。Windows 与 Wayland 屏幕访问仍需要交互式实机验收，具体执行记录见 [TESTING.md](TESTING.md)，缺项见 [LIMITATIONS.md](LIMITATIONS.md)。
+当前版本为 **0.7.4**。本仓库包含可执行实现、内置 PaddleOCR 模型与运行时、自动化测试和打包工具。Windows 与 Wayland 屏幕访问仍需要交互式实机验收，具体执行记录见 [TESTING.md](TESTING.md)，缺项见 [LIMITATIONS.md](LIMITATIONS.md)。
 
 ## 已实现
 
@@ -117,6 +117,8 @@ OCR 固定使用 PaddleOCR PP-OCRv6 Small，不再提供其他引擎选择。正
 - **DeepSeek**预设的 Base URL 为 `https://api.deepseek.com`，默认模型为 `deepseek-flash`，也可自行修改。API Key 可在设置中填写，或通过 `DEEPSEEK_API_KEY` 提供。 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)
 
 百度通用文本翻译需要填写百度翻译控制台的 AppID 和密钥。AppID 与供应商类型会随配置和已保存供应商保存；密钥按 AppID 保存，Linux 使用 GNOME Keyring，Windows 使用当前用户的凭据管理器，重新启动或重新选择百度供应商时自动取回。当前填写的密钥优先，其次使用已保存密钥，两者均为空时读取 `BAIDU_TRANSLATE_SECRET_KEY`。保存失败时设置窗口会显示原因并保留输入，解锁登录密钥环后可重新保存。升级时若已配置百度 AppID，首次读取时会把旧版公共密钥迁移到该账号。切换到其他 AppID 需填写该账号自己的密钥。SnapLing 按百度接口规范生成 MD5 签名，源语言使用自动检测，并按 OCR 行分批请求后映射回原文字框。
+
+百度返回的分段可能跨越或拆开 OCR 文字框。SnapLing 按返回的原文合并属于同一框的片段，无法对齐的批次会拆小重试。
 
 Ollama 和 DeepSeek 预设默认关闭思考模式，给译文留出输出 token。兼容服务不支持关闭思考的参数时，可取消勾选。生成被截断、仅返回思考过程或返回空内容时，应用会显示对应原因。
 
