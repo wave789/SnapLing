@@ -1,9 +1,7 @@
 #pragma once
 #include "Document.h"
 #include "ocr/OcrEngine.h"
-#ifndef Q_OS_WIN
 #include "ocr/RapidOcr.h"
-#endif
 #include "settings/Settings.h"
 #include "translation/TranslationProvider.h"
 #include <memory>
@@ -55,9 +53,8 @@ class EditorSession final : public QObject {
     void startTranslation();
     void setTranslationEnabled(bool enabled);
     bool sourceUnchanged();
-#ifndef Q_OS_WIN
+    /// 与发行包内置模型配套的默认引擎，供文字识别和翻译共享。
     RapidOcr paddleOcr{RapidOcr::Profile::Paddle};
-#endif
     TesseractOcr tesseract;
     OpenAiTranslationProvider provider;
     BaiduTranslationProvider baiduProvider;

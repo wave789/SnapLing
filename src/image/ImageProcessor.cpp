@@ -3,8 +3,14 @@
 #include <QTextLayout>
 #include <QtMath>
 #ifdef SNAPLING_HAVE_ZXING
+#ifdef Q_OS_WIN
+// Windows 直接构建 ZXing 源码，头文件仍位于源码目录而非安装目录。
+#include <ReadBarcode.h>
+#include <ReaderOptions.h>
+#else
 #include <ZXing/ReadBarcode.h>
 #include <ZXing/ReaderOptions.h>
+#endif
 #endif
 namespace SnapLing {
 QColor BasicImageProcessor::background(const QImage &image, QRect box, bool &complex) const {

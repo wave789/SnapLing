@@ -1,12 +1,7 @@
 #include "PinWindow.h"
 #include "SelectionBorder.h"
 #include "editor/Document.h"
-#include "ocr/OcrEngine.h"
-#ifndef Q_OS_WIN
 #include "ocr/RapidOcr.h"
-#else
-#include "settings/Settings.h"
-#endif
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
@@ -77,19 +72,10 @@ PinWindow::PinWindow(const Document &document, QScreen *screen, QRect pinArea)
 }
 
 /**
- * @brief 对已钉住的像素运行一次本地 OCR，补足未经识别的截图。
+ * @brief 用与截图编辑器相同的内置模型识别浮窗当前显示的像素。
  */
 void PinWindow::recognizeText() {
-#ifdef Q_OS_WIN
-    auto *engine = new TesseractOcr(this);
-    Settings settings;
-    const auto model = settings.value("ocr/path").toString();
-    const auto languages = settings.value("ocr/languages", "chi_sim+eng").toString();
-#else
     auto *engine = new RapidOcr(RapidOcr::Profile::Paddle, this);
-    const auto model = RapidOcr::modelDirectory();
-    const QString languages = "chinese_english";
-#endif
     setToolTip("正在本地识别钉图文字…");
     connect(engine, &IOcrEngine::completed, this,
             [this, engine](auto lines, qint64, bool) {
@@ -102,7 +88,7 @@ void PinWindow::recognizeText() {
         setToolTip(error);
         engine->deleteLater();
     });
-    engine->recognize(image, model, languages, true);
+    engine->recognize(image, {}, "chinese_english", true);
 }
 
 /**

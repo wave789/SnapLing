@@ -1,1 +1,3 @@
 1 ICON "snapling.ico"
+// 进程加载前读取清单，混合 DPI 截图在首个窗口创建前即采用 PerMonitorV2。
+1 24 "app.manifest"

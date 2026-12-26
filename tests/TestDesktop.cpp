@@ -12,7 +12,9 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+#include "platform/windows/WindowsCapture.h"
+#else
 #include "platform/linux/x11/X11Capture.h"
 #include <X11/Xlib.h>
 #undef None
@@ -42,6 +44,27 @@ class DesktopTarget : public QWidget {
 class TestDesktop : public QObject {
     Q_OBJECT
   private slots:
+#ifdef Q_OS_WIN
+    /** @brief 核对 GDI 截图可用，且桌面坐标映射到 Qt 窗口的实际像素。 */
+    void windowsCaptureVisiblePixels() {
+        QCOMPARE(QGuiApplication::platformName(), QString("windows"));
+        DesktopTarget target;
+        target.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&target));
+        WindowsCapture backend;
+        QSignalSpy captured(&backend, &ICaptureBackend::captured);
+        QSignalSpy errors(&backend, &ICaptureBackend::failed);
+        backend.capture(CaptureMode::Region, -1);
+        QTRY_VERIFY_WITH_TIMEOUT(captured.size() == 1 || !errors.isEmpty(), 5000);
+        QVERIFY2(errors.isEmpty(),
+                 errors.isEmpty() ? "" : qPrintable(errors[0][0].toString()));
+        const auto frame = qvariant_cast<CaptureFrame>(captured[0][0]);
+        const auto center = target.mapToGlobal(QPoint(100, 100));
+        const auto pixel = frame.toPixel(center).toPoint();
+        QVERIFY(frame.image.rect().contains(pixel));
+        QCOMPARE(frame.image.pixelColor(pixel), QColor("#20c060"));
+    }
+#endif
     void capturePopupEditSave() {
 #ifdef Q_OS_WIN
         QSKIP("Windows 桌面测试需要交互式运行器");

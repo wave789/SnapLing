@@ -1,8 +1,7 @@
 #include "SettingsDialog.h"
-#include "ocr/OcrEngine.h"
+#include "ocr/RapidOcr.h"
 #include "platform/SecretStore.h"
 #ifndef Q_OS_WIN
-#include "ocr/RapidOcr.h"
 #include <QDBusConnection>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
@@ -142,7 +141,7 @@ void addGnomeScreenshotAcceleration(QFormLayout *form) {
 #endif
 
 /**
- * @brief 构建设置界面，在用户保存时写回配置。
+ * @brief 展示平台可用设置和内置 OCR 状态，在用户保存时写回配置。
  * @param s 当前应用设置，用于载入已保存值并持久化更改。
  * @param runtime 应用当前的翻译配置，保存后供后续翻译请求使用。
  * @param parent 对话框的父窗口，可以为空。
@@ -229,8 +228,15 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
         hotkeys->addRow(label + "（可留空）", edit);
     }
 
-    auto *hint = new QLabel("Wayland 快捷键由系统授权。若未成功注册，在 Ubuntu 设置 → 键盘 → 自定义快捷键中绑定：\n\"" +
-                            QCoreApplication::applicationFilePath() + "\" --capture\n主界面可复制此命令，也可重新注册快捷键。");
+    // Windows 快捷键由程序向系统注册，冲突时应在这里更换组合键。
+#ifdef Q_OS_WIN
+    auto *hint = new QLabel("全局快捷键已被其他应用占用时，请更换组合键后重新保存。");
+#else
+    auto *hint = new QLabel(
+        "Wayland 快捷键由系统授权。若未成功注册，在 Ubuntu 设置 → 键盘 → "
+        "自定义快捷键中绑定：\n\"" + QCoreApplication::applicationFilePath() +
+        "\" --capture\n主界面可复制此命令，也可重新注册快捷键。");
+#endif
     hint->setWordWrap(true);
     hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     hotkeys->addRow(hint);
@@ -241,21 +247,14 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     paddleStatus->setWordWrap(true);
     paddleStatus->setTextFormat(Qt::PlainText);
     paddleStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
-#ifndef Q_OS_WIN
     const QFileInfo launcher(RapidOcr::launcher(RapidOcr::Profile::Paddle));
-    const QFileInfo detector(RapidOcr::modelDirectory() + "/det/PP-OCRv6_small_det.onnx");
-    const QFileInfo recognizer(RapidOcr::modelDirectory() + "/rec/PP-OCRv6_small_rec.onnx");
-    const QFileInfo detectorConfig(RapidOcr::modelDirectory() + "/det/inference.yml");
-    const QFileInfo recognizerConfig(RapidOcr::modelDirectory() + "/rec/inference.yml");
-    const bool ready = launcher.isExecutable() && detector.isFile() && recognizer.isFile() &&
-                       detectorConfig.isFile() && recognizerConfig.isFile();
+    const auto models = RapidOcr::modelDirectory();
+    const bool ready =
+        launcher.isExecutable() && RapidOcr::paddleModelsAvailable(models);
     paddleStatus->setText(
-        QString(ready ? "模型、配置和本地推理环境已随 SnapLing 安装，无需下载或选择目录。\n"
-                      : "正式安装包内置完整 OCR 运行环境；当前开发构建尚未生成运行时。\n") +
-        "模型目录：" + RapidOcr::modelDirectory() + "\n运行环境：" + launcher.absolutePath());
-#else
-    paddleStatus->setText("当前平台未提供 PaddleOCR 运行时。");
-#endif
+        QString(ready ? "模型和运行时已随 SnapLing 安装。\n"
+                      : "正式安装包内置 OCR，当前构建缺少模型或运行时。\n") +
+        "模型目录：" + models + "\n运行环境：" + launcher.absolutePath());
     ocr->addRow(paddleStatus);
     auto *ai = page("翻译服务");
     auto *preset = new QComboBox;

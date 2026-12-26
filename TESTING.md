@@ -96,8 +96,10 @@ SNAPLING_TEST_WAYLAND=1 QT_QPA_PLATFORM=wayland dbus-run-session -- \
 | Ubuntu 26.04 / GNOME Wayland | Portal 接口探测和授权请求已执行；结果见执行记录 | Screenshot/快捷键授权、ScreenCast+PipeWire、恢复与断开 |
 | Ubuntu 24.04 / X11 | 隔离容器构建与测试，结果见执行记录 | 真实登录会话、设备变化 |
 | Ubuntu 24.04 / GNOME 46 Wayland | 需真实环境 | Portal、系统快捷键降级、共享停止 |
-| Windows 10 | 源码与 CI 配置；未实际运行 | 编译、热键、右键菜单、UAC 降级、125/150/200% DPI |
-| Windows 11 | 源码与 CI 配置；未实际运行 | 同上，显示器热插拔、运行库独立部署 |
+| Windows 10 | x64 Release 已编译并在 Wine 验证 | 热键、右键菜单、UAC 降级、125/150/200% DPI |
+| Windows 11 | 同一 Windows x64 发行包已编译并在 Wine 验证 | 混合 DPI、物理多屏、显示器热插拔、原生干净系统安装 |
+
+Windows x64 产物使用 Qt 6.8.3 和 MinGW 13.1 构建。Wine 测试从含中文和空格的便携目录启动应用，验证 GDI 截图像素、二维码解码和随包 PaddleOCR 的中英文识别。钉图测试单独验证了新图的离线识别和复制。
 
 每个平台还需验证：全屏/区域/窗口/自定义形状、Esc/Enter、撤销重做、OCR 中英文/选区复制、Ollama 实际翻译、远程服务超时/断网、译文导出、保存路径不可写/磁盘满、连续截图、模型不存在/损坏、长时间后台运行。
 

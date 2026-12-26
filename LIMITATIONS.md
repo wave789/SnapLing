@@ -27,11 +27,11 @@
 
 ## 尚未验证
 
-- Windows 10、Windows 11：当前环境未编译/运行。提供源码、manifest、windeployqt/NSIS 与 GitHub Actions 配置，**配置存在不等于 CI 已执行**。
+- Windows x64 版在 Linux 上编译，使用 Wine 验证应用启动、GDI 截图和离线 OCR。Windows 10、11 的原生桌面与混合 DPI、多屏、热插拔仍需实机验收。
 - Ubuntu 24.04/26.04 GNOME Wayland：必须由用户在真实系统授权后验证截图、窗口选择、快捷键、共享停止及会话恢复。当前测试记录只对实际成功部分作出结论。
 - 两台物理显示器、混合 DPI、4K 实机、显示器拔插、真实浏览器/GTK 下拉菜单以及数小时空闲/连续工作仍需要人工测试。Xvfb 测试验证了真实 X11 像素与 Qt 菜单，但不是这些硬件/应用环境的替代品。
 - Ollama、OpenAI 兼容服务与百度翻译尚无使用真实账户/模型的端到端验收记录。已测试实际 HTTP 请求路径、百度 MD5 签名、响应解析、异步完成/取消和 JSON 校验，服务响应在自动化中来自明确的本机测试服务器。
-- AppImage 与 Windows 安装器方案未生成实机验收包；已产出的具体 Linux 包以 TESTING.md 为准。
+- AppImage 的实机验收待完成。已生成的安装包和验证环境见 TESTING.md。
 
 ## 数据与性能边界
 

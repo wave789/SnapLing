@@ -29,25 +29,56 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jurplel/install-qt-action@v4
         with:
-          version: '6.5.3'
-          arch: win64_msvc2019_64
+          version: '6.8.3'
+          arch: win64_msvc2022_64
           cache: true
-      - name: Native OCR
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v6
+      - name: Locate the app-local MSVC runtime and NSIS
         shell: pwsh
-        run: vcpkg install tesseract:x64-windows
+        run: |
+          # OCR wheel 和 Qt 都需要可随程序分发的 x64 CRT。
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $redist = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory |
+            Where-Object { Test-Path "$($_.FullName)/x64/Microsoft.VC143.CRT/msvcp140.dll" } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$redist) { throw 'MSVC x64 redistributable files not found' }
+          "SNAPLING_MSVC_CRT=$($redist.FullName)/x64/Microsoft.VC143.CRT" >> $env:GITHUB_ENV
+          $nsis = "${env:ProgramFiles(x86)}/NSIS"
+          if (!(Test-Path "$nsis/makensis.exe")) { choco install nsis --yes }
+          if (!(Test-Path "$nsis/makensis.exe")) { throw 'NSIS installation failed' }
+          $nsis >> $env:GITHUB_PATH
       - name: Configure
         shell: pwsh
-        run: cmake -S . -B build -A x64 -DSNAPLING_TESSERACT=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-      - run: cmake --build build --config Release --parallel 4
+        run: cmake -S . -B build-windows -G 'Visual Studio 17 2022' -A x64
+      - run: cmake --build build-windows --config Release --parallel 4
       - name: Tests
         shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build-windows -C Release --output-on-failure
       - name: Deploy Qt and OCR runtime
         shell: pwsh
-        run: packaging/windows/deploy.ps1 -QtBin "$env:QT_ROOT_DIR/bin"
+        run: ./packaging/windows/deploy.ps1 -QtBin "$env:QT_ROOT_DIR/bin" -MsvcRuntime "$env:SNAPLING_MSVC_CRT"
+      - name: Launch and test the deployed Windows package
+        shell: pwsh
+        env:
+          SNAPLING_TEST_PADDLEOCR: '1'
+        run: |
+          # 从带空格的目录运行，并从 PATH 移除 Qt、系统 Python 和构建工具。
+          $smoke = Join-Path $env:RUNNER_TEMP 'SnapLing Smoke'
+          Expand-Archive dist/SnapLing-Windows-x64.zip $smoke
+          Copy-Item build-windows/Release/snapling_tests.exe, "$env:QT_ROOT_DIR/bin/Qt6Test.dll" "$smoke/bin"
+          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
+          $app = Start-Process "$smoke/bin/snapling.exe" '--background','--exit-after','1000' -PassThru
+          if (!$app.WaitForExit(30000)) { $app.Kill(); throw 'SnapLing startup timed out' }
+          if ($app.ExitCode -ne 0) { throw "SnapLing startup failed with code $($app.ExitCode)" }
+          & "$smoke/bin/snapling_tests.exe" paddleOcrIsFixedAndBundled pinRecognizesUnprocessedImage -o -,txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/SnapLing-Windows-x64.zip
+          path: |
+            dist/SnapLing-Windows-x64.zip
+            dist/SnapLing-Windows-x64-Setup.exe

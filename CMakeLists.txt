@@ -13,23 +13,25 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network Concurrent Test)
 option(SNAPLING_PIPEWIRE "启用可选的 Wayland ScreenCast 兼容截图" ON)
 option(SNAPLING_TESSERACT "仅供历史回归启用的 Tesseract OCR" OFF)
 set(SNAPLING_PADDLE_RUNTIME_DIR "${CMAKE_BINARY_DIR}/paddleocr-runtime" CACHE PATH
-    "随 DEB 和便携包分发的 PaddleOCR 推理运行环境")
+    "随安装包和便携包分发的 PaddleOCR 推理运行环境")
 set(SOURCES
  src/platform/Autostart.cpp src/platform/SecretStore.cpp src/core/Types.cpp src/capture/CaptureService.cpp src/hotkey/Hotkey.cpp
  src/selection/SelectionOverlay.cpp src/editor/Document.cpp src/editor/Canvas.cpp
  src/editor/EditorSession.cpp src/editor/AnnotationTools.cpp
- src/ocr/OcrEngine.cpp src/ocr/TextLayout.cpp src/translation/TranslationProvider.cpp
+ src/ocr/OcrEngine.cpp src/ocr/RapidOcr.cpp src/ocr/TextLayout.cpp src/translation/TranslationProvider.cpp
  src/image/ImageProcessor.cpp src/history/HistoryStore.cpp src/settings/Settings.cpp
  src/ui/EditorWindow.cpp src/ui/SettingsDialog.cpp src/ui/PinWindow.cpp src/ui/ToolIcons.cpp
  src/app/SingleInstance.cpp src/app/Application.cpp resources/resources.qrc)
 if(WIN32)
+ # Ninja 下也需显式启用资源编译，以便把图标和 DPI 声明写入 EXE。
+ enable_language(RC)
  list(APPEND SOURCES src/platform/windows/WindowsCapture.cpp)
 else()
  find_package(Qt6 6.4 REQUIRED COMPONENTS DBus)
  find_package(PkgConfig REQUIRED)
  find_package(X11 REQUIRED COMPONENTS Xrandr)
  find_library(XCB_LIBRARY xcb REQUIRED)
- list(APPEND SOURCES src/ocr/RapidOcr.cpp src/platform/linux/x11/X11Capture.cpp src/platform/linux/wayland/Portal.cpp src/platform/linux/wayland/PortalConnection.cpp src/platform/linux/wayland/WaylandCapture.cpp)
+ list(APPEND SOURCES src/platform/linux/x11/X11Capture.cpp src/platform/linux/wayland/Portal.cpp src/platform/linux/wayland/PortalConnection.cpp src/platform/linux/wayland/WaylandCapture.cpp)
  if(SNAPLING_PIPEWIRE)
   pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)
   if(PIPEWIRE_FOUND)
@@ -43,7 +45,8 @@ add_library(snapling_lib STATIC ${SOURCES})
 target_include_directories(snapling_lib PUBLIC src)
 target_link_libraries(snapling_lib PUBLIC Qt6::Widgets Qt6::Network Qt6::Concurrent)
 if(MSVC)
- target_compile_options(snapling_lib PUBLIC /utf-8 /W4)
+ # RC 也依赖此目标，编译 C++ 的选项不能传给资源编译器。
+ target_compile_options(snapling_lib PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4>")
 else()
  target_compile_options(snapling_lib PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -67,7 +70,24 @@ if(SNAPLING_TESSERACT)
  endif()
  target_compile_definitions(snapling_lib PUBLIC SNAPLING_HAVE_TESSERACT)
 endif()
-if(NOT WIN32)
+if(WIN32)
+ # 内置静态解码器，使 Windows 发行包无需额外安装二维码依赖。
+ include(FetchContent)
+ if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+ endif()
+ set(BUILD_SHARED_LIBS OFF)
+ set(ZXING_WRITERS OFF CACHE STRING "SnapLing 仅使用 ZXing 解码")
+ set(ZXING_EXAMPLES OFF)
+ FetchContent_Declare(zxing
+  URL https://codeload.github.com/zxing-cpp/zxing-cpp/tar.gz/refs/tags/v2.3.0
+  URL_HASH SHA256=64e4139103fdbc57752698ee15b5f0b0f7af9a0331ecbdc492047e0772c417ba)
+ FetchContent_MakeAvailable(zxing)
+ target_link_libraries(snapling_lib PRIVATE ZXing::ZXing)
+ target_compile_definitions(snapling_lib PUBLIC SNAPLING_HAVE_ZXING)
+ install(FILES "${zxing_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/zxing
+         COMPONENT SnapLingRuntime)
+else()
  pkg_check_modules(ZXING IMPORTED_TARGET zxing)
  if(ZXING_FOUND)
   target_link_libraries(snapling_lib PRIVATE PkgConfig::ZXING)
@@ -79,24 +99,30 @@ target_link_libraries(snapling PRIVATE snapling_lib)
 # 让程序报告的版本与 CPack 使用同一个项目版本。
 target_compile_definitions(snapling PRIVATE SNAPLING_VERSION="${PROJECT_VERSION}")
 if(WIN32)
- target_sources(snapling PRIVATE packaging/windows/app.rc packaging/windows/app.manifest)
+ target_sources(snapling PRIVATE packaging/windows/app.rc)
  target_include_directories(snapling PRIVATE packaging/windows resources)
+ set_property(SOURCE packaging/windows/app.rc PROPERTY OBJECT_DEPENDS
+              "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/app.manifest")
+ if(MSVC)
+  # 清单已经作为资源嵌入，避免链接器再生成一份同编号的清单。
+  target_link_options(snapling PRIVATE /MANIFEST:NO)
+ endif()
 endif()
-install(TARGETS snapling RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS snapling RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT SnapLingRuntime)
+install(DIRECTORY "${SNAPLING_PADDLE_RUNTIME_DIR}/"
+        DESTINATION share/snapling/paddleocr-runtime
+        USE_SOURCE_PERMISSIONS OPTIONAL COMPONENT SnapLingRuntime)
+install(DIRECTORY src/assets/models/PaddleOCR/ DESTINATION share/snapling/models/paddleocr
+        COMPONENT SnapLingRuntime FILES_MATCHING PATTERN "*.onnx" PATTERN "inference.yml")
 if(UNIX)
  configure_file(packaging/linux/install-desktop.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/install-desktop.cmake" @ONLY)
  install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/install-desktop.cmake")
- install(DIRECTORY "${SNAPLING_PADDLE_RUNTIME_DIR}/"
-         DESTINATION share/snapling/paddleocr-runtime
-         USE_SOURCE_PERMISSIONS OPTIONAL)
  install(DIRECTORY tools/gnome-fast-screenshot/ DESTINATION share/gnome-shell/extensions/snapling-no-flash@snapling.local)
- install(DIRECTORY src/assets/models/PaddleOCR/ DESTINATION share/snapling/models/paddleocr
-         FILES_MATCHING PATTERN "*.onnx" PATTERN "inference.yml")
-else()
- install(FILES packaging/linux/io.snapling.SnapLing.desktop DESTINATION share/applications)
+ install(FILES resources/snapling.svg DESTINATION share/icons/hicolor/scalable/apps)
 endif()
-install(FILES resources/snapling.svg DESTINATION share/icons/hicolor/scalable/apps)
-install(FILES README.md ARCHITECTURE.md BUILD.md TESTING.md LIMITATIONS.md THIRD_PARTY.md LICENSE DESTINATION share/doc/snapling)
+install(FILES README.md ARCHITECTURE.md BUILD.md TESTING.md LIMITATIONS.md THIRD_PARTY.md LICENSE
+        DESTINATION share/doc/snapling COMPONENT SnapLingRuntime)
 install(DIRECTORY docs DESTINATION share/doc/snapling)
 install(FILES models/README.md models/manifest.json models/TESSDATA-LICENSE models/SHA256SUMS DESTINATION share/doc/snapling/models)
 if(SNAPLING_TESSERACT)
@@ -108,6 +134,11 @@ if(BUILD_TESTING)
  target_link_libraries(snapling_tests PRIVATE snapling_lib Qt6::Test)
  add_test(NAME core COMMAND snapling_tests)
  set_tests_properties(core PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;TESSDATA_PREFIX=${PROJECT_SOURCE_DIR}/models/tessdata")
+ if(WIN32)
+  # 测试可执行文件也可能在多配置的 Release 子目录内，明确指定源码模型位置。
+  set_property(TEST core APPEND PROPERTY ENVIRONMENT
+               "SNAPLING_PADDLE_MODELS=${PROJECT_SOURCE_DIR}/src/assets/models/PaddleOCR")
+ endif()
  if(SNAPLING_TESSERACT)
   add_executable(snapling_translation_screenshot_test tests/TestTranslationScreenshot.cpp)
   target_link_libraries(snapling_translation_screenshot_test PRIVATE snapling_lib Qt6::Test)

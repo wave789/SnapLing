@@ -17,7 +17,11 @@ C++20 / Qt6 Widgets 截图工具。提供真实桌面捕获、非破坏性标注
 - 钉在桌面、HEX 取色、ZXing 二维码识别、需确认的敏感信息打码建议、可关闭历史、主题与用户登录自动启动。
 - Ubuntu GNOME Wayland 默认在合成器内冻结桌面并立即显示选区，扩展不可用时自动回退到系统单次截图。设置中保留系统单次截图和 ScreenCast 兼容模式，取图后关闭临时共享。
 
-## 构建和运行
+## Windows x64 安装
+
+双击 `SnapLing-Windows-x64-Setup.exe`，安装完成后从开始菜单打开 SnapLing。也可以完整解压 `SnapLing-Windows-x64.zip` 并双击其中的 `bin/snapling.exe`。两种包都自带 Qt、OCR 模型和推理运行时。默认截图快捷键为 **Ctrl+Alt+A**。需要原地翻译时，在设置中配置所用的翻译服务。
+
+## Linux 构建和运行
 
 Ubuntu 24.04 / 26.04：
 
@@ -95,7 +99,7 @@ Ubuntu GNOME Wayland 默认使用随 `.deb` 安装的合成器扩展。系统快
 
 ## 离线 OCR
 
-OCR 固定使用 PaddleOCR PP-OCRv6 Small，不再提供其他引擎选择。正式 `.deb` 同时包含：
+OCR 固定使用 PaddleOCR PP-OCRv6 Small。正式 Linux 和 Windows 包包含以下文件。
 
 - `share/snapling/models/paddleocr/{det,rec,cls}` 下的三份 ONNX 模型和各自的 `inference.yml`。
 - `share/snapling/paddleocr-runtime` 下固定的 CPU 推理环境、启动器和本地工作脚本。

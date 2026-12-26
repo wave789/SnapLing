@@ -66,27 +66,20 @@ AppImage 方案：从 [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy/r
 
 ## Windows 10 / 11 x64
 
-安装 Visual Studio 2022 的桌面 C++ 工作负载、CMake、Qt 6.4+ MSVC x64（CI 配置 6.5.3）、vcpkg 和可选 NSIS。
+使用 Visual Studio 2022 的桌面 C++ 工作负载、CMake、Qt 6.8 x64（含 Qt SVG）、Python 3.13、uv 和 NSIS。打包时需要联网获取私有 Python 和 OCR 依赖，发布包自带运行时。Qt 动态库和插件由 windeployqt 收集，Windows 版使用系统 Schannel 支持 HTTPS。[Qt Windows 部署文档](https://doc.qt.io/qt-6.8/windows-deployment.html)
+
+在 Visual Studio 2022 的 x64 Developer PowerShell 中执行。变量 VCToolsRedistDir 指向当前工具链的重新分发目录，makensis.exe 需要在 PATH 中。
 
 ```powershell
-vcpkg install tesseract:x64-windows
-cmake -S . -B build -A x64 `
-  -DSNAPLING_TESSERACT=ON `
-  -DCMAKE_PREFIX_PATH=C:/Qt/6.5.3/msvc2019_64 `
-  -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
-cmake --build build --config Release --parallel 4
-ctest --test-dir build -C Release --output-on-failure
-.\build\Release\snapling.exe
-.\packaging\windows\deploy.ps1 -QtBin C:/Qt/6.5.3/msvc2019_64/bin
+$qt = 'C:/Qt/6.8.3/msvc2022_64'
+$crt = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT'
+cmake -S . -B build-windows -G 'Visual Studio 17 2022' -A x64 -DCMAKE_PREFIX_PATH="$qt"
+cmake --build build-windows --config Release --parallel 4
+$env:PATH = "$qt/bin;$env:PATH"
+ctest --test-dir build-windows -C Release --output-on-failure
+.\packaging\windows\deploy.ps1 -QtBin "$qt/bin" -MsvcRuntime $crt
 ```
 
-`windeployqt` 部署 Qt 插件与编译器运行库，脚本再复制 vcpkg 的应用本地 DLL。输出 `dist/SnapLing-Windows-x64.zip`；移到没有 Qt 的干净机器验证。模型随安装放入 `share/snapling/tessdata`。
+使用 Qt MinGW x64 时，先将对应 MinGW 的 bin 放入 PATH，再以 `-G Ninja -DCMAKE_BUILD_TYPE=Release` 配置并编译。打包命令额外传入 `-MinGWBin`，OCR 仍需要 `-MsvcRuntime`。用于 OCR 的 Python 与应用隔离。[Python 嵌入版文档](https://docs.python.org/3.13/using/windows.html#the-embeddable-package)
 
-```powershell
-cd packaging/windows
-makensis installer.nsi
-```
-
-安装器采用当前用户目录，无需管理员权限，创建启动菜单入口和卸载项。卸载移除本应用登录启动项，保留用户主动保存的截图和配置。图标在 `resources/snapling.ico`，DPI manifest 及兼容 DPI 初始化在平台入口中。
-
-Windows 源码与 CI 配置已提供；没有实际 Windows CI 执行记录前，不视为 Windows 构建验证完成。GitHub Actions 配置位于 `.github/workflows/build.yml`，需将项目放入有 Actions 权限的仓库后运行。
+产物是 `dist/SnapLing-Windows-x64-Setup.exe` 和 `dist/SnapLing-Windows-x64.zip`。安装器为当前用户安装并创建开始菜单和卸载入口，无需管理员权限。使用便携包时完整解压并双击 `bin/snapling.exe`。两个包都内置 PaddleOCR 模型和运行时，二维码解码通过静态链接的 ZXing 提供。

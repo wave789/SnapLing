@@ -42,14 +42,13 @@ bool EditorSession::sourceUnchanged() {
     notify("图像已更换，请重新识别或翻译。", true);
     return false;
 }
+/** @brief 接通文档及后台任务信号，保证两种启动方式共享同一套状态更新。 */
 void EditorSession::initialize() {
     connect(&document, &Document::changed, this, [this] {
         if (currentTask == Task::Idle && !approvalPending)
             setTranslationEnabled(document.state().translationMode != 0 && !document.state().translations.isEmpty());
     });
-#ifndef Q_OS_WIN
     connectOcr(paddleOcr, "paddleocr");
-#endif
     connectOcr(tesseract, "tesseract");
     connectTranslationProvider(provider);
     connectTranslationProvider(baiduProvider);
@@ -130,6 +129,10 @@ void EditorSession::connectOcr(IOcrEngine &engine, const char *name) {
         notify(error, true);
     });
 }
+/**
+ * @brief 对当前原图启动一次本地识别，后续由引擎信号提交识别结果或错误。
+ * @param thenTranslate 为真时在识别完成后继续翻译已有结果。
+ */
 void EditorSession::runOcr(bool thenTranslate) {
     if (currentTask != Task::Idle || approvalPending) {
         notify("识别或翻译任务正在运行，可继续编辑或取消当前任务。");
@@ -141,21 +144,16 @@ void EditorSession::runOcr(bool thenTranslate) {
     sourceKey = document.original().cacheKey();
     setTask(Task::Ocr);
     notify("正在本地识别文字… 可继续编辑");
-    IOcrEngine *engine = &tesseract;
-#ifndef Q_OS_WIN
-    engine = &paddleOcr;
-    // Kept only for the native regression suite; installed builds always use PaddleOCR.
-    if (qEnvironmentVariable("SNAPLING_OCR_TEST_ENGINE") == "tesseract")
-        engine = &tesseract;
+#ifdef SNAPLING_HAVE_TESSERACT
+    // 仅在显式启用历史回归引擎的构建中保留测试入口。
+    if (qEnvironmentVariable("SNAPLING_OCR_TEST_ENGINE") == "tesseract") {
+        tesseract.recognize(document.original(), settings.value("ocr/path").toString(),
+                           settings.value("ocr/languages", "chi_sim+eng").toString(),
+                           settings.value("ocr/cache", true).toBool());
+        return;
+    }
 #endif
-#ifndef Q_OS_WIN
-    if (engine == &paddleOcr)
-        engine->recognize(document.original(), RapidOcr::modelDirectory(), "chinese_english", true);
-    else
-#endif
-        engine->recognize(document.original(), settings.value("ocr/path").toString(),
-                          settings.value("ocr/languages", "chi_sim+eng").toString(),
-                          settings.value("ocr/cache", true).toBool());
+    paddleOcr.recognize(document.original(), {}, "chinese_english", true);
 }
 void EditorSession::translate(QVector<OcrLine> selected) {
     if (currentTask != Task::Idle || approvalPending) {
@@ -264,15 +262,14 @@ void EditorSession::approveTranslation(bool allowed) {
     notify("正在请求翻译服务… 可继续编辑");
     provider.translate(requestUnits, requestConfig);
 }
+/** @brief 取消当前会话的识别或翻译，撤销待用户确认的远程请求。 */
 void EditorSession::cancel() {
     if (currentTask != Task::Idle || approvalPending)
         setTranslationEnabled(false);
     translateAfterOcr = false;
     if (approvalPending)
         approveTranslation(false);
-#ifndef Q_OS_WIN
     paddleOcr.cancel();
-#endif
     tesseract.cancel();
     provider.cancel();
     baiduProvider.cancel();

@@ -11,6 +11,7 @@ class RapidOcr final : public IOcrEngine {
     explicit RapidOcr(Profile profile = Profile::Rapid, QObject *parent = nullptr);
     static QString launcher(Profile profile);
     static QString modelDirectory(Profile profile = Profile::Paddle);
+    static bool paddleModelsAvailable(const QString &directory);
     ~RapidOcr() override;
     void recognize(QImage image, QString modelPath, QString languages, bool cache) override;
     void cancel() override;

@@ -10,12 +10,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.request import urlopen
+from zipfile import ZipFile
 
 
 RAPIDOCR_VERSION = "3.10.0"
 ONNXRUNTIME_VERSION = "1.26.0"
 TOOLS = Path(__file__).resolve().parent
 FILES = ("rapidocr-worker.py", "paddleocr_profile.py")
+# Windows 使用官方嵌入版，安装后无需依赖构建机解释器的绝对路径。
+WINDOWS_PYTHON = "3.13.12"
+WINDOWS_PYTHON_SHA256 = (
+    "76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0"
+)
 
 
 def digest(path):
@@ -49,19 +56,11 @@ def launcher(name, flag):
     )
 
 
-def prune_runtime(staging):
-    site_packages = next(staging.glob("lib/python*/site-packages"), None)
-    if site_packages is None:
-        raise RuntimeError("PaddleOCR runtime has no site-packages directory")
-    for name in ("pip", "setuptools", "wheel", "pkg_resources"):
-        path = site_packages / name
-        if path.exists():
-            shutil.rmtree(path)
-    for path in list(site_packages.glob("pip-*.dist-info")) + list(site_packages.glob("setuptools-*.dist-info")) + \
-            list(site_packages.glob("wheel-*.dist-info")):
-        shutil.rmtree(path)
-    # Only the shipped Paddle models are passed to the worker; default RapidOCR
-    # model copies and inference-adjacent tooling are not needed at runtime.
+def prune_inference_packages(site_packages):
+    """移除发行包不加载的模型副本、开发工具和缓存目录。
+
+    site_packages 是已经安装完整推理依赖的 Path。删除失败时传递 OSError。
+    """
     for relative in (
         "rapidocr/models",
         "onnxruntime/tools",
@@ -72,11 +71,29 @@ def prune_runtime(staging):
         path = site_packages / relative
         if path.exists():
             shutil.rmtree(path)
-    for tests in site_packages.rglob("tests"):
-        if tests.is_dir() and ("numpy" in tests.parts or tests.parent.name == "shapely"):
-            shutil.rmtree(tests, ignore_errors=True)
+    for tests in list(site_packages.rglob("tests")):
+        if tests.is_dir() and "numpy" in tests.parts:
+            shutil.rmtree(tests)
     for cache in site_packages.rglob("__pycache__"):
         shutil.rmtree(cache, ignore_errors=True)
+
+
+def prune_runtime(staging):
+    """裁剪 Linux 虚拟环境 staging（Path），保留推理所需文件。
+
+    缺少 site-packages 时抛出 RuntimeError，文件操作失败时传递 OSError。
+    """
+    site_packages = next(staging.glob("lib/python*/site-packages"), None)
+    if site_packages is None:
+        raise RuntimeError("PaddleOCR runtime has no site-packages directory")
+    for name in ("pip", "setuptools", "wheel", "pkg_resources"):
+        path = site_packages / name
+        if path.exists():
+            shutil.rmtree(path)
+    for name in ("pip", "setuptools", "wheel"):
+        for path in site_packages.glob(f"{name}-*.dist-info"):
+            shutil.rmtree(path)
+    prune_inference_packages(site_packages)
     runtime_models = staging / "models"
     if runtime_models.exists():
         shutil.rmtree(runtime_models)
@@ -88,6 +105,69 @@ def prune_runtime(staging):
             shutil.rmtree(path, ignore_errors=True)
         else:
             path.unlink(missing_ok=True)
+
+
+def prepare_windows(output, crt, python_archive):
+    """将私有 Python 和 Windows x64 推理依赖部署到 output（Path）。
+
+    crt 是包含微软可再发行 x64 DLL 的目录。python_archive 是可选的本地官方 ZIP。
+    校验失败、依赖缺失或子进程失败时抛出异常，不发布半成品目录。
+    """
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError("构建 Windows OCR 运行时需要 uv")
+    if not crt or not all((crt / dll).is_file() for dll in (
+        "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"
+    )):
+        raise RuntimeError("请用 --windows-crt 指定微软 Visual C++ x64 CRT 目录")
+
+    output = output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
+        root = Path(temporary)
+        staging = root / "runtime"
+        archive = python_archive or root / "python.zip"
+        if not python_archive:
+            url = f"https://www.python.org/ftp/python/{WINDOWS_PYTHON}/"
+            url += f"python-{WINDOWS_PYTHON}-embed-amd64.zip"
+            with urlopen(url, timeout=60) as source, archive.open("wb") as destination:
+                shutil.copyfileobj(source, destination)
+        if digest(archive) != WINDOWS_PYTHON_SHA256:
+            raise RuntimeError("Windows Python 嵌入包 SHA256 校验失败")
+        with ZipFile(archive) as package:
+            package.extractall(staging)
+
+        # 使用目标 Windows 的 wheel 和依赖条件，Linux 构建机也能准备同一运行时。
+        site_packages = staging / "Lib" / "site-packages"
+        subprocess.run([
+            uv, "--no-config", "--no-python-downloads", "pip", "install",
+            "--python-platform", "x86_64-pc-windows-msvc",
+            "--python-version", WINDOWS_PYTHON, "--target", str(site_packages),
+            "--link-mode", "copy",
+            "--only-binary", ":all:", "--default-index", "https://pypi.org/simple",
+            f"rapidocr=={RAPIDOCR_VERSION}", f"onnxruntime=={ONNXRUNTIME_VERSION}",
+        ], check=True)
+        prune_inference_packages(site_packages)
+        # uv 生成的安装锁和命令行脚本只在构建机上有用。
+        (site_packages / ".lock").unlink(missing_ok=True)
+        for directory in ("bin", "Scripts"):
+            path = site_packages / directory
+            if path.is_dir():
+                shutil.rmtree(path)
+
+        # _pth 隔离用户 Python，并让 NumPy 等包的 DLL 初始化钩子继续生效。
+        python_tag = "python" + WINDOWS_PYTHON.rsplit(".", 1)[0].replace(".", "")
+        (staging / f"{python_tag}._pth").write_text(
+            f"{python_tag}.zip\n.\nLib/site-packages\nimport site\n", encoding="ascii"
+        )
+        for dll in sorted(crt.glob("*.dll")):
+            shutil.copy2(dll, staging)
+        for name in FILES:
+            shutil.copy2(TOOLS / name, staging / name)
+        if output.exists():
+            shutil.rmtree(output)
+        staging.replace(output)
+    print(f"Prepared bundled Windows x64 PaddleOCR runtime: {output}")
 
 
 def prepare(output, python, force):
@@ -162,6 +242,7 @@ def prepare(output, python, force):
 
 
 def main():
+    """解析目标平台和构建参数，失败时向打包脚本报告非零退出码。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output",
@@ -170,13 +251,20 @@ def main():
     )
     parser.add_argument("--python", type=Path, default=Path("/usr/bin/python3"))
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--target", choices=("linux", "windows-x64"),
+                        default="windows-x64" if sys.platform == "win32" else "linux")
+    parser.add_argument("--windows-crt", type=Path)
+    parser.add_argument("--windows-python-archive", type=Path)
     args = parser.parse_args()
-    if sys.platform != "linux":
+    if args.target == "linux" and sys.platform != "linux":
         parser.error("DEB PaddleOCR runtime can only be prepared on Linux")
-    if not args.python.is_file():
+    if args.target == "linux" and not args.python.is_file():
         parser.error(f"Python interpreter not found: {args.python}")
     try:
-        prepare(args.output, args.python, args.force)
+        if args.target == "windows-x64":
+            prepare_windows(args.output, args.windows_crt, args.windows_python_archive)
+        else:
+            prepare(args.output, args.python, args.force)
     except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
         parser.exit(1, f"Unable to prepare the bundled PaddleOCR runtime:\n{error}\n")
 

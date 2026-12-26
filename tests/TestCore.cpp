@@ -171,6 +171,7 @@ class TestCore : public QObject {
             }
         }
     }
+    /** @brief 验证编辑器在浅色和深色桌面调色板下的文字和按钮状态。 */
     void lightEditorCommandBars() {
         const auto savedPalette = QApplication::palette();
         const auto restore = qScopeGuard([savedPalette] { QApplication::setPalette(savedPalette); });
@@ -198,13 +199,15 @@ class TestCore : public QObject {
                     return b;
             return nullptr;
         };
-        auto containsColor = [](const QImage &image, QColor color) {
+        const auto containsColor = [](const QImage &image, QColor color,
+                                      int tolerance = 12) {
             for (int y = 0; y < image.height(); ++y)
                 for (int x = 0; x < image.width(); ++x) {
                     const auto pixel = image.pixelColor(x, y);
-                    // 字形边缘会与底色混合，允许少量抗锯齿色差。
-                    if (qAbs(pixel.red() - color.red()) <= 12 && qAbs(pixel.green() - color.green()) <= 12 &&
-                        qAbs(pixel.blue() - color.blue()) <= 12 && pixel.alpha() == 255)
+                    if (qAbs(pixel.red() - color.red()) <= tolerance &&
+                        qAbs(pixel.green() - color.green()) <= tolerance &&
+                        qAbs(pixel.blue() - color.blue()) <= tolerance &&
+                        pixel.alpha() == 255)
                         return true;
                 }
             return false;
@@ -217,7 +220,9 @@ class TestCore : public QObject {
             QVERIFY2(b && b->isVisible(), name);
             const auto pixels = rendered(b);
             QVERIFY2(containsColor(pixels, background), name);
-            QVERIFY2(containsColor(pixels, b->isEnabled() ? QColor("#1c2535") : QColor("#667282")), name);
+            // 小字号在 Windows 的抗锯齿下可能没有实心像素，允许文字色与底色轻混。
+            const QColor foreground(b->isEnabled() ? "#1c2535" : "#667282");
+            QVERIFY2(containsColor(pixels, foreground, 24), name);
         }
         editor.document()->change([](auto &state) {
             state.translations = {{"line", "Hello", "你好", "中文", "done", {5, 5, 100, 24}}};
@@ -513,6 +518,32 @@ class TestCore : public QObject {
         auto mapped = mapOcr({l}, t);
         QCOMPARE(mapped[0].box, t.mapRect(l.box));
         QCOMPARE(mapped[0].polygon, t.map(l.polygon));
+    }
+    /** @brief 用固定输入验证发行包链接的解码器能读取截图中的二维码。 */
+    void qrDecodesFromImage() {
+#ifdef SNAPLING_HAVE_ZXING
+        // 版本 1 的二维码内容为 SnapLing，四周留白模拟截图中的定位边界。
+        static constexpr const char *rows[] = {
+            "111111101000101111111", "100000101101001000001", "101110101111101011101",
+            "101110101010101011101", "101110100111101011101", "100000101010101000001",
+            "111111101010101111111", "000000000000000000000", "110011100000100101111",
+            "010001010110101011010", "001010111000111011110", "111111000111100100011",
+            "100001111011011110011", "000000001011100010101", "111111100111001010010",
+            "100000101100011010000", "101110101010111011010", "101110100110111010111",
+            "101110100100110011000", "100000101101100110000", "111111101111001110101"
+        };
+        QImage modules(29, 29, QImage::Format_RGB32);
+        modules.fill(Qt::white);
+        for (int y = 0; y < 21; ++y)
+            for (int x = 0; x < 21; ++x)
+                if (rows[y][x] == '1')
+                    modules.setPixelColor(x + 4, y + 4, Qt::black);
+        QString error;
+        QCOMPARE(decodeQr(modules.scaled(174, 174), error), QStringList{"SnapLing"});
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+#else
+        QSKIP("此 Linux 构建未启用 ZXing");
+#endif
     }
     void rawTextureBmpCanBeDecoded() {
         QByteArray bytes;
@@ -1125,7 +1156,6 @@ class TestCore : public QObject {
      * @brief 钉图在没有缓存结果时独立运行 PaddleOCR，并可复制识别结果。
      */
     void pinRecognizesUnprocessedImage() {
-#ifndef Q_OS_WIN
         const auto launcher = RapidOcr::launcher(RapidOcr::Profile::Paddle);
         if (!QFileInfo(launcher).isExecutable())
             QSKIP("此测试需要内置 PaddleOCR 运行时");
@@ -1151,9 +1181,6 @@ class TestCore : public QObject {
             return QApplication::clipboard()->text().contains("Hello");
         };
         QTRY_VERIFY_WITH_TIMEOUT(canCopy(), 15000);
-#else
-        QSKIP("PaddleOCR 运行时随 Linux 版本提供");
-#endif
     }
     void overflowCannotSilentlyExport() {
         QTemporaryDir tmp;
@@ -1841,8 +1868,8 @@ class TestCore : public QObject {
         QSKIP("本构建禁用 OCR");
 #endif
     }
+    /** @brief 验证默认 OCR 设置，并在打包测试中执行真实中英文识别。 */
     void paddleOcrIsFixedAndBundled() {
-#ifndef Q_OS_WIN
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         Settings settings(tmp.filePath("settings.ini"));
@@ -1851,20 +1878,25 @@ class TestCore : public QObject {
         QVERIFY(!dialog.findChild<QComboBox *>("ocrEngine"));
         auto *status = dialog.findChild<QLabel *>("paddleOcrStatus");
         QVERIFY(status);
-        QVERIFY(status->text().contains("安装包内置") || status->text().contains("随 SnapLing 安装"));
+        QVERIFY(status->text().contains("安装包内置") ||
+                status->text().contains("随 SnapLing 安装"));
         auto *buttons = dialog.findChild<QDialogButtonBox *>();
         QVERIFY(buttons);
         buttons->button(QDialogButtonBox::Save)->click();
         QCOMPARE(dialog.result(), int(QDialog::Accepted));
         QCOMPARE(Settings(tmp.filePath("settings.ini")).value("ocr/engine").toString(), QString("paddleocr"));
-        QVERIFY(QFileInfo(RapidOcr::modelDirectory() + "/det/inference.yml").isFile());
-        QVERIFY(QFileInfo(RapidOcr::modelDirectory() + "/rec/inference.yml").isFile());
+        QVERIFY(RapidOcr::paddleModelsAvailable(RapidOcr::modelDirectory()));
         if (!qEnvironmentVariableIsSet("SNAPLING_TEST_PADDLEOCR"))
             return;
         QImage image(1000, 240, QImage::Format_RGB32);
         image.fill(Qt::white);
         QPainter painter(&image);
+#ifdef Q_OS_WIN
+        // 使用 Windows 中文字体及其系统回退，避免依赖 Linux 的字体名称。
+        QFont font("Microsoft YaHei");
+#else
         QFont font("Noto Sans CJK SC");
+#endif
         font.setPixelSize(48);
         painter.setFont(font);
         painter.setPen(Qt::black);
@@ -1872,7 +1904,9 @@ class TestCore : public QObject {
         painter.drawText(30, 170, "中文识别测试 你好世界");
         painter.end();
         EditorSession session(image, settings, config);
-        QTest::ignoreMessage(QtInfoMsg, QRegularExpression("ocr_ms=\\d+ cold=\\d lines=\\d+ engine=paddleocr"));
+        const QRegularExpression ocrLog(
+            "ocr_ms=\\d+ cold=\\d lines=\\d+ engine=paddleocr");
+        QTest::ignoreMessage(QtInfoMsg, ocrLog);
         session.runOcr();
         QTRY_COMPARE_WITH_TIMEOUT(session.task(), EditorSession::Task::Idle, 120000);
         const auto &lines = session.document.state().ocr;
@@ -1885,9 +1919,6 @@ class TestCore : public QObject {
             QVERIFY(QRectF(image.rect()).contains(line.box));
             QVERIFY(line.polygon.size() >= 3);
         }
-#else
-        QSKIP("PaddleOCR runtime is currently packaged for Linux");
-#endif
     }
 };
 QTEST_MAIN(TestCore)

@@ -53,6 +53,11 @@ bool parseLines(const QByteArray &output, QSize imageSize, QVector<OcrLine> &lin
 }
 } // namespace
 
+/**
+ * @brief 查找随程序部署的本地 OCR 启动程序。
+ * @param profile 识别配置，Linux 使用对应脚本，Windows 共用解释器。
+ * @return 启动程序绝对路径。缺失时返回预期安装路径供调用方报告错误。
+ */
 QString RapidOcr::launcher(Profile profile) {
     const auto configured = qEnvironmentVariable("SNAPLING_PADDLE_RUNTIME");
     if (!configured.isEmpty()) {
@@ -61,40 +66,71 @@ QString RapidOcr::launcher(Profile profile) {
             return file.absoluteFilePath();
     }
     const auto binary = QCoreApplication::applicationDirPath();
+    const auto installed =
+        QDir::cleanPath(binary + "/../share/snapling/paddleocr-runtime");
+#ifdef Q_OS_WIN
+    Q_UNUSED(profile)
+    // 直接启动解释器，使含空格或中文的路径无需经过批处理脚本解析。
+    const QString executable = "python.exe";
+    const QStringList candidates{installed + '/' + executable,
+                                 binary + "/paddleocr-runtime/" + executable};
+#else
     const QString executable = profile == Profile::Paddle ? "run-paddle-ocr" : "run-ocr";
     const QStringList candidates{
         binary + "/paddleocr-runtime/" + executable,
-        QDir::cleanPath(binary + "/../share/snapling/paddleocr-runtime/" + executable),
+        installed + '/' + executable,
         "/usr/share/snapling/paddleocr-runtime/" + executable,
-        QDir::homePath() + "/.local/snapling/share/snapling/paddleocr-runtime/" + executable};
+        QDir::homePath() + "/.local/snapling/share/snapling/paddleocr-runtime/" +
+            executable
+    };
+#endif
     for (const auto &path : candidates) {
         const QFileInfo file(path);
         if (file.isFile() && file.isExecutable())
             return file.absoluteFilePath();
     }
-    return QDir::cleanPath(binary + "/../share/snapling/paddleocr-runtime/" + executable);
+    return installed + '/' + executable;
 }
+/**
+ * @brief 检查 PaddleOCR 推理需要的三个模型及对应配置。
+ * @param directory 待检查的模型根目录，空路径视为缺失。
+ * @return 所有必需文件都存在时返回真。
+ */
+bool RapidOcr::paddleModelsAvailable(const QString &directory) {
+    if (directory.isEmpty())
+        return false;
+    const QDir root(directory);
+    return QFileInfo(root.filePath("det/PP-OCRv6_small_det.onnx")).isFile() &&
+           QFileInfo(root.filePath("det/inference.yml")).isFile() &&
+           QFileInfo(root.filePath("cls/PP-OCR_text_angle.onnx")).isFile() &&
+           QFileInfo(root.filePath("cls/inference.yml")).isFile() &&
+           QFileInfo(root.filePath("rec/PP-OCRv6_small_rec.onnx")).isFile() &&
+           QFileInfo(root.filePath("rec/inference.yml")).isFile();
+}
+
+/**
+ * @brief 查找配套模型，在安装目录和开发目录之间选择可用的完整模型。
+ * @param profile 识别引擎配置。Rapid 模型与该引擎启动程序同目录部署。
+ * @return 模型根目录的绝对路径。缺失时返回预期的安装路径。
+ */
 QString RapidOcr::modelDirectory(Profile profile) {
     if (profile == Profile::Paddle) {
         const auto configured = qEnvironmentVariable("SNAPLING_PADDLE_MODELS");
         const auto binary = QCoreApplication::applicationDirPath();
-        const QStringList candidates{
-            configured,
-            binary + "/../src/assets/models/PaddleOCR",
-            QDir::cleanPath(binary + "/../share/snapling/models/paddleocr"),
-            "/usr/share/snapling/models/paddleocr",
-            QDir::homePath() + "/.local/snapling/share/snapling/models/paddleocr"};
+        const auto installed =
+            QDir::cleanPath(binary + "/../share/snapling/models/paddleocr");
+        QStringList candidates{configured, installed,
+                               binary + "/../src/assets/models/PaddleOCR"};
+#ifndef Q_OS_WIN
+        const auto userShare = QDir::homePath() + "/.local/snapling/share";
+        candidates << "/usr/share/snapling/models/paddleocr"
+                   << userShare + "/snapling/models/paddleocr";
+#endif
         for (const auto &path : candidates) {
-            if (path.isEmpty())
-                continue;
-            const QDir directory(QDir::cleanPath(path));
-            if (QFileInfo(directory.filePath("det/PP-OCRv6_small_det.onnx")).isFile() &&
-                QFileInfo(directory.filePath("det/inference.yml")).isFile() &&
-                QFileInfo(directory.filePath("rec/PP-OCRv6_small_rec.onnx")).isFile() &&
-                QFileInfo(directory.filePath("rec/inference.yml")).isFile())
-                return directory.absolutePath();
+            if (paddleModelsAvailable(path))
+                return QDir(path).absolutePath();
         }
-        return QDir::cleanPath(binary + "/../share/snapling/models/paddleocr");
+        return installed;
     }
     return QFileInfo(launcher(profile)).dir().absoluteFilePath("models");
 }
@@ -192,11 +228,25 @@ void RapidOcr::recognize(QImage image, QString, QString, bool) {
     }));
 }
 
+/**
+ * @brief 启动离线推理并通过进程管道接收 UTF-8 JSON。
+ * @param helper 私有解释器或 Linux 启动脚本的绝对路径。
+ * @param imagePath 已写入当前任务临时目录的 PNG 绝对路径。
+ * @details 启动失败由已连接的 QProcess 错误信号处理。
+ */
 void RapidOcr::startProcess(const QString &helper, const QString &imagePath) {
     process.setStandardInputFile(QProcess::nullDevice());
-    QStringList arguments{imagePath};
+    QStringList arguments;
+#ifdef Q_OS_WIN
+    // Windows 的重定向输出可能使用系统代码页，强制 UTF-8 保留识别出的中文。
+    arguments << "-I" << "-X" << "utf8" << "-B"
+              << QFileInfo(helper).dir().filePath("rapidocr-worker.py");
     if (profile == Profile::Paddle)
-        arguments.prepend(modelDirectory(profile));
+        arguments << "--paddleocr";
+#endif
+    if (profile == Profile::Paddle)
+        arguments << modelDirectory(profile);
+    arguments << imagePath;
     process.start(helper, arguments);
 }
 
