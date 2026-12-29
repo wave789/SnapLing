@@ -23,6 +23,11 @@ $ErrorActionPreference = 'Stop'
 $Build = (Resolve-Path -LiteralPath $Build).Path
 $QtBin = (Resolve-Path -LiteralPath $QtBin).Path
 $MsvcRuntime = (Resolve-Path -LiteralPath $MsvcRuntime).Path
+# 安装器、卸载项和程序共用此构建的 CMake 项目版本。
+$versionEntry = Select-String -LiteralPath "$Build/CMakeCache.txt" `
+    -Pattern '^CMAKE_PROJECT_VERSION:STATIC=(\d+\.\d+\.\d+)$' | Select-Object -First 1
+if (!$versionEntry) { throw '无法读取构建的 SnapLing 版本' }
+$version = $versionEntry.Matches[0].Groups[1].Value
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $dist = Join-Path $root 'dist'
 $work = Join-Path $dist ('.windows-' + [guid]::NewGuid().ToString('N'))
@@ -81,6 +86,7 @@ try {
     Copy-Item "$root/README.md", "$root/LICENSE" $stage
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$work/$zip")
     & makensis "/DPAYLOAD=$stage" "/DSETUP_EXE=$work/$installer" `
+        "/DSNAPLING_VERSION=$version" `
         "$PSScriptRoot/installer.nsi"
     if ($LASTEXITCODE -ne 0) { throw 'NSIS 安装程序生成失败' }
 

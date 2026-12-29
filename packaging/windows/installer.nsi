@@ -23,6 +23,16 @@ SetCompressor lzma
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; 发行构建传入项目版本，以便系统文件属性和应用列表显示同一版本。
+!ifdef SNAPLING_VERSION
+VIProductVersion "${SNAPLING_VERSION}.0"
+VIAddVersionKey "ProductName" "SnapLing"
+VIAddVersionKey "FileDescription" "SnapLing Setup"
+VIAddVersionKey "ProductVersion" "${SNAPLING_VERSION}"
+VIAddVersionKey "FileVersion" "${SNAPLING_VERSION}.0"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 wave789"
+!endif
+
 ; 在解包之前拦截 32 位系统，避免出现安装完成后才发现无法运行的情况。
 Function .onInit
 ${IfNot} ${RunningX64}
@@ -39,6 +49,9 @@ File /r "${PAYLOAD}/*"
 CreateShortcut "$SMPROGRAMS\SnapLing.lnk" "$INSTDIR\bin\snapling.exe"
 WriteUninstaller "$INSTDIR\Uninstall.exe"
 WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapLing" "DisplayName" "SnapLing"
+!ifdef SNAPLING_VERSION
+WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapLing" "DisplayVersion" "${SNAPLING_VERSION}"
+!endif
 WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapLing" "DisplayIcon" "$INSTDIR\bin\snapling.exe"
 WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapLing" "InstallLocation" "$INSTDIR"
 WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapLing" "UninstallString" '"$INSTDIR\Uninstall.exe"'

@@ -248,6 +248,8 @@ class PortalHotkey final : public IHotkeyBackend {
   public:
     /** @brief 监听当前应用的 Portal 和 GNOME 快捷键通知。 */
     PortalHotkey() {
+        // Qt 6.4 查找槽参数的类型名时，可能还未解析过 D-Bus 对象路径。
+        qRegisterMetaType<QDBusObjectPath>();
         qDBusRegisterMetaType<Shortcut>();
         qDBusRegisterMetaType<QList<Shortcut>>();
         QDBusConnection::sessionBus().connect(
