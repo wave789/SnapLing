@@ -1,10 +1,8 @@
 #include "AnnotationTools.h"
 #include "Canvas.h"
 #include "ui/ToolIcons.h"
-#include <QApplication>
 #include <QActionGroup>
 #include <QColorDialog>
-#include <QDoubleSpinBox>
 #include <QComboBox>
 #include <QIntValidator>
 #include <QLabel>
@@ -12,50 +10,11 @@
 #include <QPainter>
 #include <QSignalBlocker>
 #include <QFontDialog>
-#include <QMenu>
 #include <QSpinBox>
 #include <QToolBar>
-#include <QWidgetAction>
 #include <tuple>
 
 namespace SnapLing {
-static void addProperties(QToolBar *toolbar, Canvas *canvas, bool dark) {
-    QObject::connect(toolbar->addAction(toolIcon(ToolIcon::Style, dark), "颜色"), &QAction::triggered, canvas, [canvas] {
-        const auto color = QColorDialog::getColor(canvas->color(), canvas);
-        if (color.isValid())
-            canvas->setColor(color);
-    });
-    auto *width = new QSpinBox(toolbar);
-    width->setRange(1, 50);
-    width->setValue(3);
-    width->setPrefix("线宽 ");
-    width->setAccessibleName("线宽");
-    toolbar->addWidget(width);
-    QObject::connect(width, qOverload<int>(&QSpinBox::valueChanged), canvas, &Canvas::setWidth);
-    QObject::connect(toolbar->addAction(toolIcon(ToolIcon::Text, dark), "字体"), &QAction::triggered, canvas, [canvas] {
-        bool accepted;
-        auto font = QFontDialog::getFont(&accepted, canvas->currentStyle().font, canvas);
-        if (accepted) {
-            if (font.pixelSize() < 1)
-                font.setPixelSize(qRound(font.pointSizeF() * 96 / 72));
-            canvas->setFont(font);
-        }
-    });
-    auto *opacity = new QDoubleSpinBox(toolbar);
-    opacity->setRange(.05, 1);
-    opacity->setSingleStep(.1);
-    opacity->setValue(1);
-    opacity->setPrefix("透明度 ");
-    opacity->setAccessibleName("透明度");
-    toolbar->addWidget(opacity);
-    QObject::connect(opacity, qOverload<double>(&QDoubleSpinBox::valueChanged), canvas, &Canvas::setOpacity);
-    QObject::connect(canvas, &Canvas::styleChanged, toolbar, [canvas, width, opacity] {
-        const QSignalBlocker blockWidth(width), blockOpacity(opacity);
-        width->setValue(qRound(canvas->currentStyle().width));
-        opacity->setValue(canvas->currentStyle().opacity);
-    });
-    configureIconToolbar(toolbar, dark);
-}
 static QIcon colorSwatch(QColor color) {
     QPixmap pixels(32, 32);
     pixels.fill(Qt::transparent);
@@ -66,7 +25,15 @@ static QIcon colorSwatch(QColor color) {
     p.drawEllipse(QRectF(4, 4, 24, 24));
     return QIcon(pixels);
 }
-static void addAdvancedProperties(QToolBar *bar, Canvas *canvas) {
+/**
+ * @brief 把正在使用的绘图或文字样式接到工具栏控件上。
+ * @param bar 放颜色和尺寸控件的工具栏。
+ * @param canvas 提供默认样式和已选标注样式的画布。
+ * @param compact 为真时，仅在有可调样式时显示独立的属性栏。
+ * @details 例如切到文字时，先读取文字字体，把「线宽」换成「字号」，
+ * 再更新控件。读回样式时拦住控件信号，避免切工具也写入撤销记录。
+ */
+void addAnnotationProperties(QToolBar *bar, Canvas *canvas, bool compact) {
     QList<QAction *> colors;
     const QList<QPair<QString, QColor>> palette{
         {"红", QColor("#ef4444")}, {"绿", QColor("#16a34a")}, {"蓝", QColor("#2563eb")},
@@ -78,7 +45,9 @@ static void addAdvancedProperties(QToolBar *bar, Canvas *canvas) {
         QObject::connect(action, &QAction::triggered, canvas, [canvas, color] { canvas->setColor(color); });
         colors << action;
     }
-    auto *custom = bar->addAction(toolIcon(ToolIcon::Style), "自定义颜色…");
+    const auto colorIcon = compact ? toolIcon(ToolIcon::Style, true)
+                                   : toolIcon(ToolIcon::Style);
+    auto *custom = bar->addAction(colorIcon, "自定义颜色…");
     QObject::connect(custom, &QAction::triggered, canvas, [canvas] {
         const auto color = QColorDialog::getColor(canvas->color(), canvas, "自定义标注颜色");
         if (color.isValid())
@@ -109,7 +78,8 @@ static void addAdvancedProperties(QToolBar *bar, Canvas *canvas) {
     };
     QObject::connect(size, &QComboBox::activated, canvas, applySize);
     QObject::connect(size->lineEdit(), &QLineEdit::editingFinished, canvas, applySize);
-    auto *font = bar->addAction("字体…");
+    auto *font = compact ? bar->addAction(toolIcon(ToolIcon::Text, true), "字体…")
+                         : bar->addAction("字体…");
     QObject::connect(font, &QAction::triggered, canvas, [canvas] {
         bool ok;
         auto f = QFontDialog::getFont(&ok, canvas->currentStyle().font, canvas, "标注字体");
@@ -136,10 +106,17 @@ static void addAdvancedProperties(QToolBar *bar, Canvas *canvas) {
         const bool applicable = style.tool != Tool::Select && style.tool != Tool::Crop &&
                                 style.tool != Tool::Ocr && style.tool != Tool::Picker;
         for (auto *action : colors) {
-            action->setChecked(applicable && !redact && action->data().value<QColor>() == style.color);
+            const bool matches = action->data().value<QColor>() == style.color;
+            action->setChecked(applicable && !redact && matches);
             action->setEnabled(applicable && !redact);
+            if (compact)
+                action->setVisible(!redact);
         }
         custom->setEnabled(applicable && !redact);
+        if (compact) {
+            custom->setVisible(!redact);
+            bar->setVisible(applicable);
+        }
         font->setVisible(text);
         const QSignalBlocker blockSize(size), blockOpacity(opacity);
         const bool highlight = style.tool == Tool::Highlighter;
@@ -163,8 +140,19 @@ static void addAdvancedProperties(QToolBar *bar, Canvas *canvas) {
     };
     QObject::connect(canvas, &Canvas::styleChanged, bar, sync);
     sync();
+    if (compact)
+        configureIconToolbar(bar, true);
 }
-void addAnnotationTools(QToolBar *toolbar, Canvas *canvas, bool advanced, bool compact) {
+
+/**
+ * @brief 放置标注工具，并让按钮跟随画布当前工具。
+ * @param toolbar 放工具按钮的工具栏。
+ * @param canvas 接收工具切换的画布。
+ * @param advanced 为真时添加高级编辑工具和同排样式控件。
+ * @details 例如即时编辑点箭头时，按钮先切换画布工具并交还焦点，
+ * 画布再通知下方属性栏显示箭头的颜色和线宽。
+ */
+void addAnnotationTools(QToolBar *toolbar, Canvas *canvas, bool advanced) {
     auto *group = new QActionGroup(toolbar);
     QList<std::tuple<QString, Tool, ToolIcon>> tools{
         {"选择", Tool::Select, ToolIcon::Select}, {"矩形", Tool::Rectangle, ToolIcon::Rectangle},
@@ -177,7 +165,10 @@ void addAnnotationTools(QToolBar *toolbar, Canvas *canvas, bool advanced, bool c
         tools.append({"取色", Tool::Picker, ToolIcon::Picker});
     }
     for (const auto &[name, tool, icon] : tools) {
-        auto *action = toolbar->addAction(compact ? toolIcon(icon, true) : toolIcon(icon), name);
+        if (!advanced && (tool == Tool::Select || tool == Tool::Highlighter))
+            continue;
+        const auto image = advanced ? toolIcon(icon) : toolIcon(icon, true);
+        auto *action = toolbar->addAction(image, name);
         action->setCheckable(true);
         action->setChecked(tool == Tool::Select);
         action->setData(int(tool));
@@ -193,21 +184,10 @@ void addAnnotationTools(QToolBar *toolbar, Canvas *canvas, bool advanced, bool c
             action->setChecked(action->data().toInt() == int(tool));
         group->setExclusive(true);
     });
-    toolbar->addSeparator();
-    if (compact) {
-        auto *menu = new QMenu(toolbar);
-        auto *properties = new QToolBar(menu);
-        addProperties(properties, canvas, true);
-        auto *content = new QWidgetAction(menu);
-        content->setDefaultWidget(properties);
-        menu->addAction(content);
-        auto *style = toolbar->addAction(toolIcon(ToolIcon::Style, true), "颜色、线宽与字体");
-        QObject::connect(style, &QAction::triggered, toolbar, [toolbar, style, menu] {
-            const auto *button = toolbar->widgetForAction(style);
-            menu->popup(button->mapToGlobal(QPoint(0, button->height() + 4)));
-        });
-    } else
-        addAdvancedProperties(toolbar, canvas);
-    configureIconToolbar(toolbar, compact);
+    if (advanced) {
+        toolbar->addSeparator();
+        addAnnotationProperties(toolbar, canvas, false);
+    }
+    configureIconToolbar(toolbar, !advanced);
 }
 } // namespace SnapLing

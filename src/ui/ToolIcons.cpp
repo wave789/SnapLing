@@ -159,21 +159,30 @@ QIcon toolIcon(ToolIcon icon) {
 QIcon toolIcon(ToolIcon icon, bool dark) {
     return QIcon(new ToolIconEngine(icon, dark));
 }
+/**
+ * @brief 统一图标按钮的外观，同时保留提示和辅助功能名称。
+ * @param toolbar 已放入 QAction 的工具栏。
+ * @param dark 为真时使用截图上的紧凑深色样式。
+ * @details 例如即时工具栏用较小的图标和边距，最后把「撤销」等动作名
+ * 交给提示和读屏，使图标按钮仍然容易辨认。
+ */
 void configureIconToolbar(QToolBar *toolbar, bool dark) {
     toolbar->setMovable(false);
     toolbar->setFloatable(false);
-    toolbar->setIconSize({20, 20});
+    toolbar->setIconSize(dark ? QSize(18, 18) : QSize(20, 20));
     toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
     if (dark)
         toolbar->setStyleSheet(
             "QToolBar{background:#202328;border:0;spacing:1px;padding:0}"
-            "QToolButton{background:transparent;border:1px solid transparent;border-radius:5px;padding:5px;color:#d3d9e1}"
+            "QToolButton{background:transparent;border:1px solid transparent;"
+            "border-radius:5px;padding:4px;color:#d3d9e1}"
             "QToolButton:hover{background:#343a43}"
             "QToolButton:checked{background:#153e32;border-color:#24604b}"
             "QToolButton[translationActive=\"true\"]{background:#08b783;border-color:#08b783}"
             "QToolButton[translationActive=\"true\"]:hover{background:#09c58d}"
-            "QToolBar::separator{background:#454b54;width:1px;margin:7px 4px}"
-            "QSpinBox,QDoubleSpinBox{background:#2c323b;color:#d3d9e1;border:1px solid #49525e;padding:3px}");
+            "QToolBar::separator{background:#454b54;width:1px;margin:5px 3px}"
+            "QSpinBox,QComboBox{background:#2c323b;color:#d3d9e1;"
+            "border:1px solid #49525e;border-radius:4px;padding:2px}");
     else
         toolbar->setStyleSheet({});
     for (auto *action : toolbar->actions())

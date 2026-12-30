@@ -145,6 +145,8 @@ void addGnomeScreenshotAcceleration(QFormLayout *form) {
  * @param s 当前应用设置，用于载入已保存值并持久化更改。
  * @param runtime 应用当前的翻译配置，保存后供后续翻译请求使用。
  * @param parent 对话框的父窗口，可以为空。
+ * @details 例如载入旧的自动复制开关后，把它显示为选区和标注共用的选项，
+ * 用户点击保存时再写回这个开关。
  */
 SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *parent)
     : QDialog(parent) {
@@ -194,7 +196,7 @@ SettingsDialog::SettingsDialog(Settings &s, ProviderConfig &runtime, QWidget *pa
     auto *background = new QCheckBox("关闭主窗口后继续运行");
     background->setChecked(s.value("general/background", true).toBool());
     general->addRow(background);
-    auto *autoCopy = new QCheckBox("选区确定或调整后自动复制图片");
+    auto *autoCopy = new QCheckBox("框选、调整选区或提交标注后自动复制图片");
     // 缺省启用选区复制，已保存的关闭设置继续生效。
     autoCopy->setChecked(s.value("general/autoCopy", true).toBool());
     general->addRow(autoCopy);

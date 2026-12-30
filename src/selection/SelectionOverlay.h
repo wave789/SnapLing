@@ -80,7 +80,8 @@ class SelectionOverlay final : public QWidget {
     ResizeHandle handleAt(QPointF point) const;
     void updateCursor(ResizeHandle handle);
     void finishSelection();
-    void copyCommittedSelection();
+    void queueAutoCopy(QImage image);
+    void publishAutoCopy();
     void prepareQuickEditor();
     void showQuickCanvas();
     void beginQuickEditing();
@@ -116,7 +117,8 @@ class SelectionOverlay final : public QWidget {
     qint64 displayPixmapSource = -1;
     QSize displayPixmapSize;
     QRectF preparedSelection;
-    bool selectionCopyPending = false; ///< 已确认且等待复制的选区。
+    QVector<Annotation> lastAnnotations; ///< 上次已检查复制状态的标注。
+    QImage pendingCopy; ///< 已提交、等待窗口取得焦点后复制的画面。
     bool selectionNotified = false;
     bool quickEditingNotified = false;
     bool finalized = false;

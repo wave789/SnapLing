@@ -5,12 +5,15 @@
 #include <QApplication>
 #include <QAction>
 #include <QClipboard>
+#include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QImageReader>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QMenu>
 #include <QProcess>
@@ -340,6 +343,7 @@ class TestQuickEdit : public QObject {
     }
     /**
      * @brief 列出拖画和点击放置的标注，覆盖不同命中区域与手柄类型。
+     * @details 例如用椭圆检查角点，用文字检查单击放置和再次编辑。
      */
     void adjustOtherAnnotations_data() {
         QTest::addColumn<QString>("name");
@@ -349,7 +353,6 @@ class TestQuickEdit : public QObject {
         QTest::newRow("line") << QString("直线") << Tool::Line << true;
         QTest::newRow("arrow") << QString("箭头") << Tool::Arrow << true;
         QTest::newRow("pen") << QString("画笔") << Tool::Pen << false;
-        QTest::newRow("highlighter") << QString("荧光") << Tool::Highlighter << false;
         QTest::newRow("mosaic") << QString("马赛克") << Tool::Mosaic << true;
         QTest::newRow("text") << QString("文字") << Tool::Text << false;
         QTest::newRow("number") << QString("序号") << Tool::Number << false;
@@ -618,11 +621,17 @@ class TestQuickEdit : public QObject {
         QTRY_COMPARE_WITH_TIMEOUT(windows<EditorWindow>().size(), 1, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(overlay.isNull(), 3000);
     }
+    /**
+     * @brief 检查截图工具栏保留的入口及翻译按钮的状态。
+     * @details 例如先检查「选择」和旧的样式入口已从截图面板移除，
+     * 再启动和取消翻译，核对按钮颜色与文档状态。
+     */
     void iconToolbarAndTranslationToggle() {
         capture({20, 250, 760, 80});
         QVERIFY(overlay);
         auto *toolbar = overlay->findChild<QFrame *>("quickToolbar");
-        for (const auto &removed : {"模糊", "全选文字", "复制文字", "复制译文", "原文、译文、对照"})
+        for (const auto &removed : {"选择", "荧光", "颜色、线宽与字体", "模糊",
+                                   "全选文字", "复制文字", "复制译文", "原文、译文、对照"})
             for (auto *action : overlay->findChildren<QAction *>())
                 QVERIFY2(action->text() != removed, qPrintable(removed));
         for (auto *button : toolbar->findChildren<QToolButton *>())
@@ -637,11 +646,13 @@ class TestQuickEdit : public QObject {
                 QVERIFY2(toolbar->rect().contains(QRect(button->mapTo(toolbar, QPoint(0, 0)), button->size())),
                          qPrintable(button->accessibleName()));
             }
-        QVERIFY(toolbar->grab().save(QCoreApplication::applicationDirPath() + "/icon-toolbar.png"));
         auto *button = toolbar->findChild<QToolButton *>("translationButton");
         QVERIFY(button);
         const auto inactive = button->grab().toImage();
         draw("箭头", {20, 10}, {100, 20});
+        const auto preview =
+            QCoreApplication::applicationDirPath() + "/icon-toolbar.png";
+        QVERIFY(toolbar->grab().save(preview));
         auto session = overlay->session();
         const auto annotated = session->document.render();
         delay = 400;
@@ -686,6 +697,110 @@ class TestQuickEdit : public QObject {
         QTest::mouseClick(advanced, Qt::LeftButton);
         QVERIFY(!advanced->isChecked());
         QCOMPARE(session->document.render(), annotated);
+    }
+    /**
+     * @brief 分别验证打开和关闭自动复制时的编辑流程。
+     * @details 例如开启时会复制刚提交的箭头，关闭时会保留原剪贴板内容。
+     */
+    void annotationPropertiesAndClipboard_data() {
+        QTest::addColumn<bool>("autoCopy");
+        QTest::newRow("enabled") << true;
+        QTest::newRow("disabled") << false;
+    }
+
+    /**
+     * @brief 验证即时样式、文字输入尺寸和标注的复制时机。
+     * @details 例如选好蓝色粗线后画箭头，拖动时检查剪贴板仍是上一张图。
+     * 松手后再画文字，检查输入框逐行增高，提交和撤销都能更新截图。
+     */
+    void annotationPropertiesAndClipboard() {
+        QFETCH(bool, autoCopy);
+        Settings settings;
+        const auto saved = settings.value("general/autoCopy", true);
+        settings.set("general/autoCopy", autoCopy);
+        const auto restore = qScopeGuard([&] {
+            settings.set("general/autoCopy", saved);
+        });
+        auto *clipboard = QApplication::clipboard();
+        const QString previous = "保留的剪贴板内容";
+        clipboard->setText(previous);
+        capture(QRect(30, 30, 700, 380), true, false, false);
+        QVERIFY(overlay);
+        auto *toolbar = overlay->findChild<QFrame *>("quickToolbar");
+        auto *properties = toolbar->findChild<QToolBar *>("quickAnnotationProperties");
+        QVERIFY(properties && properties->isHidden());
+        auto *canvas = overlay->canvasWidget();
+        auto &document = overlay->session()->document;
+        const auto checkClipboard = [&] {
+            if (autoCopy)
+                QCOMPARE(clipboard->image(), document.render());
+            else
+                QCOMPARE(clipboard->text(), previous);
+        };
+        checkClipboard();
+
+        click("箭头");
+        QVERIFY(properties->isVisible());
+        auto *tools = toolbar->findChild<QToolBar *>("quickAnnotationTools");
+        QVERIFY(properties->geometry().top() > tools->geometry().bottom());
+        auto *size = properties->findChild<QComboBox *>();
+        QVERIFY(size);
+        size->setFocus();
+        size->setCurrentText("6");
+        QTest::keyClick(size->lineEdit(), Qt::Key_Return);
+        click("蓝色");
+        const auto transform = canvas->sourceToWidget();
+        const auto start = transform.map(QPointF(45, 50)).toPoint();
+        const auto end = transform.map(QPointF(165, 75)).toPoint();
+        QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(canvas, end, 20);
+        checkClipboard();
+        QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, end);
+        QCOMPARE(document.state().annotations.size(), 1);
+        QCOMPARE(document.state().annotations.first().width, 6);
+        QCOMPARE(document.state().annotations.first().color, QColor("#2563eb"));
+        checkClipboard();
+
+        click("文字");
+        QVERIFY(properties->isVisible());
+        QVERIFY(properties->findChild<QLabel *>()->text() == "字号");
+        const auto beforeText = canvas->grab().toImage();
+        QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier,
+                          transform.map(QPointF(140, 100)).toPoint());
+        auto *input = canvas->findChild<QTextEdit *>("annotationTextInput");
+        QVERIFY(input && input->isVisible());
+        // 取输入框底部留白的像素，核对透出的仍是截图底色。
+        const auto sample = input->pos() + QPoint(3, input->height() - 3);
+        const auto pixel = (QPointF(sample) * beforeText.devicePixelRatio()).toPoint();
+        const auto actual = canvas->grab().toImage().pixelColor(pixel);
+        QCOMPARE(actual, beforeText.pixelColor(pixel));
+        const int line = input->fontMetrics().lineSpacing();
+        const int initialHeight = input->height();
+        QVERIFY(initialHeight < 2 * line);
+        const auto hintWidth =
+            input->fontMetrics().horizontalAdvance(input->placeholderText());
+        QVERIFY(input->width() <= hintWidth + 16);
+        QTest::keyClicks(input, "Note");
+        QTest::keyClick(input, Qt::Key_Return);
+        QTest::keyClicks(input, "Second");
+        QVERIFY(input->height() > initialHeight);
+        checkClipboard();
+        QTest::keyClick(input, Qt::Key_Return, Qt::ControlModifier);
+        QCOMPARE(document.state().annotations.size(), 2);
+        checkClipboard();
+        click("撤销");
+        QCOMPARE(document.state().annotations.size(), 1);
+        checkClipboard();
+        click("重做");
+        QCOMPARE(document.state().annotations.size(), 2);
+        checkClipboard();
+        clipboard->setText(previous);
+        document.change([](auto &state) {
+            state.ocr = {{"line", "文字", {20, 20, 48, 24}, {}, .9}};
+        });
+        QCOMPARE(clipboard->text(), previous);
+        canvas->setTool(Tool::Ocr);
+        QVERIFY(properties->isHidden());
     }
     void cancelTranslationDuringOcr() {
         capture({20, 250, 760, 80});

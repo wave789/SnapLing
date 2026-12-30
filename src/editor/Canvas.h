@@ -33,6 +33,8 @@ class Canvas final : public QWidget {
     QSize sizeHint() const override;
     QTransform sourceToWidget() const;
   signals:
+    /// 例如撤销画笔后发出重新合成的图片，供剪贴板使用。
+    void imageCommitted(const QImage &image);
     void styleChanged();
     void zoomChanged(int percent);
     void copyRequested();
@@ -62,6 +64,7 @@ class Canvas final : public QWidget {
     void updateObjectDrag(QPointF point);
     void selectAnnotation(int index);
     void beginTextEdit(Annotation annotation, int index = -1);
+    void fitTextEditor();
     Document *document;
     QImage cached;
     TextLayout textLayout;
@@ -77,6 +80,7 @@ class Canvas final : public QWidget {
     TextPosition textStart, textEnd;
     bool overlayMode = false;
     QPointer<QTextEdit> textEditor;
+    QImage textEditBackground;
     Annotation textDraft;
     int textIndex = -1;
 };

@@ -6,9 +6,11 @@
 #include <QLineF>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QTextBlock>
 #include <QTextBoundaryFinder>
 #include <QWheelEvent>
 #include <QTextEdit>
+#include <QtMath>
 #include <algorithm>
 namespace SnapLing {
 namespace {
@@ -56,8 +58,15 @@ void Canvas::setOverlayMode(bool enabled) {
     setMinimumSize(enabled ? QSize(1, 1) : QSize(320, 240));
     update();
 }
+/**
+ * @brief 刷新已提交画面和画布上的文字数据。
+ * @details 例如松开鼠标画完箭头后，先合成带箭头的图，再把这张图交给
+ * 即时编辑的自动复制逻辑。拖动中的预览不会经过这里。
+ */
 void Canvas::rebuild() {
     cached = document->render();
+    if (textEditor && textIndex >= 0)
+        textEditBackground = document->render(textIndex);
     if (editingObject)
         dragging = editingObject = false;
     previewingObject = false;
@@ -68,6 +77,7 @@ void Canvas::rebuild() {
     emit zoomChanged(zoomPercent());
     updateGeometry();
     update();
+    emit imageCommitted(cached);
 }
 QSize Canvas::sizeHint() const {
     return cached.isNull() ? QSize(900, 550)
@@ -148,8 +158,14 @@ bool Canvas::event(QEvent *e) {
         emit zoomChanged(zoomPercent());
     return handled;
 }
+/**
+ * @brief 更新画布缩放显示，并让正在输入的文字框跟随新尺寸。
+ * @param e Qt 提供的尺寸变化事件。
+ * @details 例如缩小编辑器后，按当前空间重新计算输入框的可见宽高。
+ */
 void Canvas::resizeEvent(QResizeEvent *e) {
     QWidget::resizeEvent(e);
+    fitTextEditor();
     emit zoomChanged(zoomPercent());
 }
 /**
@@ -249,6 +265,11 @@ void Canvas::selectAllText() {
     textEnd = {last, int(textLayout.characters(last).size()) - 1};
     update();
 }
+/**
+ * @brief 画已提交的底图，再画选择框、拖动和绘图预览。
+ * @details 例如重新编辑「备注」时，用暂时去掉旧文字的底图，
+ * 让透明输入框里的新内容清楚可见。
+ */
 void Canvas::paintEvent(QPaintEvent *) {
     QPainter p(this);
     if (!overlayMode)
@@ -258,7 +279,7 @@ void Canvas::paintEvent(QPaintEvent *) {
     auto t = sourceToWidget();
     auto view = document->imageTransform().inverted() * t;
     p.setTransform(view);
-    p.drawImage(0, 0, cached);
+    p.drawImage(0, 0, textEditBackground.isNull() ? cached : textEditBackground);
     p.setTransform(t);
     if (activeTool == Tool::Ocr) {
         p.setPen(QPen(QColor(80, 165, 245, 100), 1));
@@ -270,7 +291,8 @@ void Canvas::paintEvent(QPaintEvent *) {
         for (auto r : textLayout.selectionRects(textStart, textEnd))
             p.drawRect(r);
     }
-    if (selected >= 0 && selected < document->state().annotations.size()) {
+    if (selected >= 0 && selected < document->state().annotations.size() &&
+        (!textEditor || selected != textIndex)) {
         const auto &a = previewingObject ? pending : document->state().annotations[selected];
         if (previewingObject)
             Document::paintAnnotation(p, document->original(), a);
@@ -513,6 +535,13 @@ void Canvas::wheelEvent(QWheelEvent *e) {
     emit zoomChanged(zoomPercent());
     update();
 }
+/**
+ * @brief 在落笔位置打开透明文字框。
+ * @param annotation 本次输入的文字和样式，至少包含一个落笔点。
+ * @param index 已有标注的索引，负数表示新建。
+ * @details 例如点击空白写备注时，用当前字号显示一行「输入文字」。
+ * 若是改旧备注，先用去掉旧文字的底图，再把原内容交给输入框。
+ */
 void Canvas::beginTextEdit(Annotation annotation, int index) {
     finishTextEdit(true);
     textDraft = std::move(annotation);
@@ -520,6 +549,19 @@ void Canvas::beginTextEdit(Annotation annotation, int index) {
     auto *editor = new QTextEdit(this);
     textEditor = editor;
     editor->setObjectName("annotationTextInput");
+    editor->setAcceptRichText(false);
+    editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    editor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    editor->setStyleSheet("QTextEdit#annotationTextInput{background:transparent;"
+                          "border:1px dashed #3685cc}");
+    editor->viewport()->setStyleSheet("background:transparent");
+    auto palette = editor->palette();
+    palette.setColor(QPalette::Base, Qt::transparent);
+    palette.setColor(QPalette::Text, textDraft.color);
+    palette.setColor(QPalette::PlaceholderText, QColor("#808080"));
+    editor->setPalette(palette);
+    editor->viewport()->setAutoFillBackground(false);
+    editor->document()->setDocumentMargin(3);
     auto font = textDraft.font;
     const auto transform = sourceToWidget();
     const auto scale = QLineF(transform.map(QPointF()), transform.map(QPointF(1, 0))).length();
@@ -528,28 +570,67 @@ void Canvas::beginTextEdit(Annotation annotation, int index) {
     else
         font.setPointSizeF(qMax(1., font.pointSizeF() * scale));
     editor->setFont(font);
-    editor->setTextColor(textDraft.color);
     editor->setPlainText(textDraft.text);
-    editor->setPlaceholderText("输入文字，Ctrl+Enter 完成，Esc 取消");
-    auto point = sourceToWidget().map(textDraft.points.first()).toPoint();
-    const int editorWidth = qMin(320, width());
-    const int editorHeight = qMin(100, height());
-    editor->setGeometry(qBound(0, point.x(), width() - editorWidth),
-                        qBound(0, point.y(), height() - editorHeight), editorWidth, editorHeight);
+    editor->setPlaceholderText("输入文字");
+    editor->setToolTip("Enter 换行，Ctrl+Enter 完成，Esc 取消");
+    if (index >= 0)
+        textEditBackground = document->render(index);
+    connect(editor, &QTextEdit::textChanged, this, &Canvas::fitTextEditor);
+    editor->ensurePolished();
+    fitTextEditor();
     editor->installEventFilter(this);
     editor->show();
     editor->setFocus();
     editor->selectAll();
+    update();
 }
+
+/**
+ * @brief 根据提示、文字和画布边界调整输入框。
+ * @details 例如空框只留四个提示字的宽度和一行高度。按 Enter 后，
+ * 先算最长行能占多宽，再按该宽度排版，让换行只增加所需的高度。
+ */
+void Canvas::fitTextEditor() {
+    if (!textEditor || width() <= 0 || height() <= 0)
+        return;
+    auto *document = textEditor->document();
+    const QFontMetricsF metrics(textEditor->font());
+    const auto frame = 2 * textEditor->frameWidth();
+    const auto margin = 2 * document->documentMargin();
+    const auto point = sourceToWidget().map(textDraft.points.first()).toPoint();
+    const auto hint = metrics.horizontalAdvance(textEditor->placeholderText());
+    const auto minWidth = qCeil(hint + margin) + frame + 1;
+    qreal longest = hint;
+    for (auto block = document->begin(); block.isValid(); block = block.next())
+        longest = qMax(longest, metrics.horizontalAdvance(block.text()));
+
+    // 靠近右边缘时至少给提示留一行，长内容在剩余宽度内换行。
+    const int available = qMin(width(), qMax(minWidth, width() - point.x()));
+    const int editorWidth = qMin(available, qCeil(longest + margin) + frame + 1);
+    document->setTextWidth(qMax(1, editorWidth - frame));
+    const int editorHeight = qMin(height(), qCeil(document->size().height()) + frame);
+    textEditor->setGeometry(qBound(0, point.x(), width() - editorWidth),
+                            qBound(0, point.y(), height() - editorHeight),
+                            editorWidth, editorHeight);
+}
+
+/**
+ * @brief 关闭输入框并按需提交一次标注修改。
+ * @param commit 为真时保存输入，为假时丢弃输入。
+ * @details 例如按 Esc 后，先移除输入框，再恢复原先的文字底图。
+ * 保存时才写文档，触发重绘、撤销记录和自动复制。
+ */
 void Canvas::finishTextEdit(bool commit) {
     if (!textEditor)
         return;
     auto *editor = textEditor.data();
     textEditor = nullptr;
+    textEditBackground = {};
     editor->removeEventFilter(this);
     textDraft.text = editor->toPlainText();
     editor->hide();
     editor->deleteLater();
+    update();
     if (!commit)
         return;
     const int index = textIndex;

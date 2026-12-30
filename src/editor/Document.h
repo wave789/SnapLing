@@ -31,6 +31,8 @@ struct Annotation {
     qreal width = 3, opacity = 1;
     QString text;
     QFont font;
+    /// 逐项比较标注，例如移动箭头后，坐标不同就需要更新剪贴板。
+    bool operator==(const Annotation &) const = default;
     QRectF bounds(QSize imageSize = {}) const;
     bool hit(QPointF point, QSize imageSize, qreal tolerance, bool includeInterior) const;
 };

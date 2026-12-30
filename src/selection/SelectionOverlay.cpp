@@ -4,7 +4,6 @@
 #include "ui/PinWindow.h"
 #include "ui/SelectionBorder.h"
 #include "ui/ToolIcons.h"
-#include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -18,7 +17,6 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QStyle>
-#include <QMenu>
 #include <QVBoxLayout>
 #include <QGuiApplication>
 #include <QKeyEvent>
@@ -29,6 +27,7 @@
 #include <QWindow>
 #include <QWheelEvent>
 #include <QtMath>
+#include <utility>
 namespace SnapLing {
 QImage maskedSelection(const QImage &source, const QPainterPath &path) {
     QRect bounds = path.boundingRect().toAlignedRect().intersected(source.rect());
@@ -568,8 +567,8 @@ void SelectionOverlay::mouseDoubleClickEvent(QMouseEvent *) {
 /**
  * @brief 处理覆盖层快捷键，并提交已确认选区的键盘微调。
  * @param e Qt 提供的按键事件。
- * @details 方向键移动选区，配合 Shift 调整右下角。
- * 鼠标拖动仍由释放事件提交，避免复制预览。
+ * @details 例如在样式栏输入线宽后按 Enter，只确认该数值。
+ * 在选区上按方向键可移动，配合 Shift 可调整右下角。
  */
 void SelectionOverlay::keyPressEvent(QKeyEvent *e) {
     if (e->key() == Qt::Key_Escape) {
@@ -577,7 +576,13 @@ void SelectionOverlay::keyPressEvent(QKeyEvent *e) {
         return;
     }
     if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
-        if (!canvas || !canvas->isEditingText())
+        const auto *properties =
+            toolbar ? toolbar->findChild<QToolBar *>("quickAnnotationProperties")
+                    : nullptr;
+        const auto *focus = QApplication::focusWidget();
+        const bool editingStyle =
+            properties && focus && properties->isAncestorOf(focus);
+        if (!editingStyle && (!canvas || !canvas->isEditingText()))
             confirm();
         return;
     }
@@ -628,7 +633,8 @@ void SelectionOverlay::wheelEvent(QWheelEvent *e) {
 }
 /**
  * @brief 提交有效选区，让工具栏和剪贴板共享裁剪结果。
- * @details 跳过空选区。首次提交时通知应用关闭其他覆盖层。
+ * @details 例如松开鼠标完成缩放后，先用新选区更新文档，再把新截图交给
+ * 剪贴板。首次提交还会通知应用关闭其他覆盖层。
  */
 void SelectionOverlay::finishSelection() {
     selectionReady = selected.width() >= 1 && selected.height() >= 1;
@@ -642,11 +648,8 @@ void SelectionOverlay::finishSelection() {
         selectionReady = false;
         return;
     }
-    if (changed) {
-        selectionCopyPending =
-            editing->settings.value("general/autoCopy", true).toBool();
-        copyCommittedSelection();
-    }
+    if (changed)
+        queueAutoCopy(editing->document.original());
     if (!selectionNotified) {
         selectionNotified = true;
         emit selectionFinalized();
@@ -655,19 +658,32 @@ void SelectionOverlay::finishSelection() {
     update();
 }
 /**
- * @brief 将已提交的原始选区写入系统剪贴板。
- * @details Wayland 选区可能在窗口取得焦点前到达，需要延后写入。
+ * @brief 在开启自动复制时登记一张已提交的图。
+ * @param image 选区原图或画布刚合成的图像。
+ * @details 例如连续加两笔时，后提交的画面会替换尚未发出的那张。
  */
-void SelectionOverlay::copyCommittedSelection() {
-    if (!selectionCopyPending || currentPhase == Phase::Cancelled)
+void SelectionOverlay::queueAutoCopy(QImage image) {
+    if (!editing->settings.value("general/autoCopy", true).toBool())
+        return;
+    pendingCopy = std::move(image);
+    publishAutoCopy();
+}
+
+/**
+ * @brief 把待复制的图片交给系统剪贴板。
+ * @details 例如 Wayland 框选先于窗口激活时，先保留图片，收到激活事件再发出。
+ */
+void SelectionOverlay::publishAutoCopy() {
+    if (pendingCopy.isNull() || currentPhase == Phase::Cancelled)
         return;
     if (QGuiApplication::platformName().contains("wayland") && !isActiveWindow())
         return;
-    selectionCopyPending = false;
-    QApplication::clipboard()->setImage(editing->document.original());
+    QApplication::clipboard()->setImage(std::exchange(pendingCopy, QImage{}));
 }
 /**
  * @brief 准备选区快照及即时编辑控件，未提交有效选区时跳过。
+ * @details 例如重新拖动选框时，先裁出新底图，再复用原来的画布和按钮。
+ * 进入编辑后，画布每次合成新图都检查标注有无变化，再决定是否复制。
  */
 void SelectionOverlay::prepareQuickEditor() {
     if (currentPhase != Phase::Selecting || selected.width() < 1 || selected.height() < 1)
@@ -706,6 +722,15 @@ void SelectionOverlay::prepareQuickEditor() {
                                             .arg(selectionBorderColor));
         connect(canvas, &Canvas::confirmRequested, this, &SelectionOverlay::confirm);
         connect(canvas, &Canvas::copyRequested, this, &SelectionOverlay::copy);
+        lastAnnotations = editing->document.state().annotations;
+        connect(canvas, &Canvas::imageCommitted, this, [this](const QImage &image) {
+            const auto &annotations = editing->document.state().annotations;
+            if (lastAnnotations == annotations)
+                return;
+            lastAnnotations = annotations;
+            if (currentPhase == Phase::QuickEditing)
+                queueAutoCopy(image);
+        });
         connect(canvas, &Canvas::toolChanged, this, [this](Tool) {
             if (currentPhase == Phase::Selecting)
                 showQuickCanvas();
@@ -751,27 +776,33 @@ void SelectionOverlay::beginQuickEditing() {
 }
 /**
  * @brief 创建即时编辑操作，并为选框角落准备单独的 Pin 按钮。
+ * @details 例如选画笔时，主按钮留在顶行，下方展示当前画笔样式。
+ * OCR 或翻译的提示仍排在这些操作的下面。
  */
 void SelectionOverlay::createToolbar() {
     toolbar = new QFrame(this);
     toolbar->setObjectName("quickToolbar");
     toolbar->setStyleSheet("QWidget{background:#202328;color:#d3d9e1}"
-                          "QFrame#quickToolbar{border:1px solid #3d444e;border-radius:9px}"
-                          "QMenu{background:#202328;border:1px solid #4b5563;padding:5px}"
-                          "QMenu::item{padding:7px 20px} QMenu::item:selected{background:#34443f}");
+                          "QFrame#quickToolbar{border:1px solid #3d444e;"
+                          "border-radius:7px}");
     auto *layout = new QVBoxLayout(toolbar);
-    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setContentsMargins(3, 2, 3, 2);
+    layout->setSpacing(2);
     auto *row = new QBoxLayout(QBoxLayout::LeftToRight);
     row->setObjectName("quickToolRow");
     row->setSpacing(0);
     layout->addLayout(row);
     auto *tools = new QToolBar(toolbar);
     tools->setObjectName("quickAnnotationTools");
-    addAnnotationTools(tools, canvas, false, true);
+    addAnnotationTools(tools, canvas, false);
     row->addWidget(tools);
     auto *actions = new QToolBar(toolbar);
     actions->setObjectName("quickActionTools");
     row->addWidget(actions);
+    auto *properties = new QToolBar(toolbar);
+    properties->setObjectName("quickAnnotationProperties");
+    layout->addWidget(properties);
+    addAnnotationProperties(properties, canvas, true);
     auto add = [&](QString name, ToolIcon icon, auto callback) {
         auto *action = actions->addAction(toolIcon(icon, true), name);
         connect(action, &QAction::triggered, this, callback);
@@ -836,6 +867,8 @@ void SelectionOverlay::createToolbar() {
     connect(pinButton, &QToolButton::clicked, this, &SelectionOverlay::pinSelection);
     auto *approval = new QWidget(toolbar);
     auto *approvalLayout = new QHBoxLayout(approval);
+    approvalLayout->setContentsMargins(2, 0, 2, 0);
+    approvalLayout->setSpacing(4);
     auto *destination = new QLabel(approval);
     destination->setWordWrap(true);
     auto *allow = new QPushButton("允许发送", approval);
@@ -891,14 +924,25 @@ void SelectionOverlay::createToolbar() {
         redo->setEnabled(editing->document.canRedo());
         positionEditor();
     });
+    connect(canvas, &Canvas::styleChanged, this, [this] {
+        fitToolbar();
+        positionEditor();
+    });
     fitToolbar();
 }
+
+/**
+ * @brief 按当前可见的按钮和属性行收紧面板。
+ * @details 例如窄屏下主按钮分成两行。切到文字时，还要算上刚显示的字号行，
+ * 让它和其他按钮一起保持在覆盖层里。
+ */
 void SelectionOverlay::fitToolbar() {
     if (!toolbar)
         return;
     auto *row = toolbar->findChild<QBoxLayout *>("quickToolRow");
     auto *tools = toolbar->findChild<QToolBar *>("quickAnnotationTools");
     auto *actions = toolbar->findChild<QToolBar *>("quickActionTools");
+    auto *properties = toolbar->findChild<QToolBar *>("quickAnnotationProperties");
     const int available = qMax(1, width() - 16);
     const auto layoutMargins = toolbar->layout()->contentsMargins();
     const auto frameMargins = toolbar->contentsMargins();
@@ -907,8 +951,11 @@ void SelectionOverlay::fitToolbar() {
     actions->setMinimumWidth(qMin(actions->sizeHint().width(), qMax(1, available - surround)));
     const int combined = tools->sizeHint().width() + actions->sizeHint().width() + surround;
     row->setDirection(combined <= available ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
-    const int desired = combined <= available ? combined : qMax(tools->sizeHint().width(), actions->sizeHint().width()) + surround;
-    toolbar->setFixedWidth(qMin(available, desired));
+    const int desired = combined <= available ? combined
+        : qMax(tools->sizeHint().width(), actions->sizeHint().width()) + surround;
+    const int propertyWidth = properties->isHidden() ? 0
+        : properties->sizeHint().width() + surround;
+    toolbar->setFixedWidth(qMin(available, qMax(desired, propertyWidth)));
     toolbar->adjustSize();
     toolbar->layout()->activate();
 }
@@ -1052,12 +1099,13 @@ void SelectionOverlay::resizeEvent(QResizeEvent *event) {
 /**
  * @brief 窗口激活后发布先前提交的选区。
  * @param event Qt 提供的窗口状态变化事件。
+ * @details 例如 Wayland 恢复焦点后，排队写入先前准备好的截图。
  */
 void SelectionOverlay::changeEvent(QEvent *event) {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::ActivationChange && selectionCopyPending &&
+    if (event->type() == QEvent::ActivationChange && !pendingCopy.isNull() &&
         isActiveWindow())
-        QTimer::singleShot(0, this, &SelectionOverlay::copyCommittedSelection);
+        QTimer::singleShot(0, this, &SelectionOverlay::publishAutoCopy);
 }
 void SelectionOverlay::closeEvent(QCloseEvent *event) {
     if (!finalized) {
