@@ -3,6 +3,7 @@
 #include "ui/EditorWindow.h"
 #include "ui/PinWindow.h"
 #include <QApplication>
+#include <QAbstractItemView>
 #include <QAction>
 #include <QClipboard>
 #include <QComboBox>
@@ -20,6 +21,7 @@
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QScreen>
+#include <QSpinBox>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -710,7 +712,8 @@ class TestQuickEdit : public QObject {
 
     /**
      * @brief 验证即时样式、文字输入尺寸和标注的复制时机。
-     * @details 例如选好蓝色粗线后画箭头，拖动时检查剪贴板仍是上一张图。
+     * @details 例如从粗细预设切到手输，再用减号调不透明度，
+     * 画蓝色箭头时检查剪贴板仍是上一张图。
      * 松手后再画文字，检查输入框逐行增高，提交和撤销都能更新截图。
      */
     void annotationPropertiesAndClipboard() {
@@ -745,10 +748,27 @@ class TestQuickEdit : public QObject {
         QVERIFY(properties->geometry().top() > tools->geometry().bottom());
         auto *size = properties->findChild<QComboBox *>();
         QVERIFY(size);
+        auto *presets = properties->findChild<QToolButton *>("annotationSizePresets");
+        QVERIFY(presets && presets->isVisible() && !presets->icon().isNull());
+        QTest::mouseClick(presets, Qt::LeftButton);
+        QTRY_VERIFY(size->view()->isVisible());
+        QTest::keyClick(size->view(), Qt::Key_End);
+        QTest::keyClick(size->view(), Qt::Key_Return);
+        QCOMPARE(canvas->currentStyle().width, 10);
         size->setFocus();
         size->setCurrentText("6");
         QTest::keyClick(size->lineEdit(), Qt::Key_Return);
         click("蓝色");
+        auto *opacity = properties->findChild<QSpinBox *>("annotationOpacity");
+        auto *less = properties->findChild<QToolButton *>("annotationOpacityDown");
+        auto *more = properties->findChild<QToolButton *>("annotationOpacityUp");
+        QVERIFY(opacity && less && more && !more->isEnabled());
+        QTest::mouseClick(less, Qt::LeftButton);
+        QCOMPARE(opacity->value(), 95);
+        QVERIFY(more->isEnabled());
+        QTest::mouseClick(more, Qt::LeftButton);
+        QCOMPARE(opacity->value(), 100);
+        QTest::mouseClick(less, Qt::LeftButton);
         const auto transform = canvas->sourceToWidget();
         const auto start = transform.map(QPointF(45, 50)).toPoint();
         const auto end = transform.map(QPointF(165, 75)).toPoint();
@@ -758,12 +778,16 @@ class TestQuickEdit : public QObject {
         QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, end);
         QCOMPARE(document.state().annotations.size(), 1);
         QCOMPARE(document.state().annotations.first().width, 6);
+        QCOMPARE(document.state().annotations.first().opacity, .95);
         QCOMPARE(document.state().annotations.first().color, QColor("#2563eb"));
         checkClipboard();
 
         click("文字");
         QVERIFY(properties->isVisible());
-        QVERIFY(properties->findChild<QLabel *>()->text() == "字号");
+        auto *label = properties->findChild<QLabel *>("annotationSizeLabel");
+        QVERIFY(label);
+        QCOMPARE(label->text(), QString("字号"));
+        QCOMPARE(opacity->value(), 100);
         const auto beforeText = canvas->grab().toImage();
         QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier,
                           transform.map(QPointF(140, 100)).toPoint());

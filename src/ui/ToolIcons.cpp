@@ -12,6 +12,8 @@ namespace SnapLing {
  * @brief 在统一的 24 像素坐标系内绘制操作图标。
  * @param p 已配置颜色和缩放的画笔。
  * @param icon 要绘制的操作图标。
+ * @details 例如线宽图标先用同样长的三道笔画对齐，再逐道加粗，
+ * 放到小按钮上也能一眼看出它是调粗细的。
  */
 static void drawIcon(QPainter &p, ToolIcon icon) {
     auto line = [&](qreal x1, qreal y1, qreal x2, qreal y2) { p.drawLine(QPointF(x1, y1), QPointF(x2, y2)); };
@@ -56,6 +58,50 @@ static void drawIcon(QPainter &p, ToolIcon icon) {
         line(5, 7, 19, 7); line(5, 12, 19, 12); line(5, 17, 19, 17);
         p.drawEllipse(QPointF(10, 7), 2, 2); p.drawEllipse(QPointF(16, 12), 2, 2);
         p.drawEllipse(QPointF(8, 17), 2, 2); break;
+    case ToolIcon::Palette: {
+        QPainterPath outline;
+        outline.moveTo(12, 3.5);
+        outline.cubicTo(17.5, 3.5, 21, 6.9, 21, 11.4);
+        outline.cubicTo(21, 14.2, 19.4, 15.6, 17, 15.6);
+        outline.cubicTo(14.6, 15.6, 13.1, 15.6, 13.1, 17.2);
+        outline.cubicTo(13.1, 18.1, 14.2, 18.7, 13.5, 19.8);
+        outline.cubicTo(12.7, 21.1, 10.6, 20.8, 9.3, 20.2);
+        outline.cubicTo(5.4, 18.8, 3, 15.7, 3, 11.4);
+        outline.cubicTo(3, 7, 6.9, 3.5, 12, 3.5);
+        p.drawPath(outline);
+        p.setBrush(p.pen().color());
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(7.4, 11.6), 1.35, 1.35);
+        p.drawEllipse(QPointF(10.2, 7.6), 1.35, 1.35);
+        p.drawEllipse(QPointF(15.3, 8), 1.35, 1.35);
+        break;
+    }
+    case ToolIcon::StrokeWidth: {
+        auto pen = p.pen();
+        for (int i = 0; i < 3; ++i) {
+            pen.setWidthF(1.5 + i);
+            p.setPen(pen);
+            line(4, 5 + i * 6, 20, 5 + i * 6);
+        }
+        break;
+    }
+    case ToolIcon::Opacity: {
+        const QRectF circle(4, 4, 16, 16);
+        p.drawEllipse(circle);
+        p.setBrush(p.pen().color());
+        p.setPen(Qt::NoPen);
+        p.drawPie(circle, 90 * 16, 180 * 16);
+        break;
+    }
+    case ToolIcon::ChevronDown:
+        p.drawPolyline(QPolygonF{{5, 9}, {12, 16}, {19, 9}});
+        break;
+    case ToolIcon::Plus:
+        line(12, 5, 12, 19);
+        [[fallthrough]];
+    case ToolIcon::Minus:
+        line(5, 12, 19, 12);
+        break;
     case ToolIcon::Ocr:
     case ToolIcon::SelectText:
         p.drawPolyline(QPolygonF{{8, 4}, {4, 4}, {4, 9}});

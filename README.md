@@ -2,7 +2,7 @@
 
 C++20 / Qt6 Widgets 截图工具。提供真实桌面捕获、非破坏性标注、图片上的离线 OCR 文字选择，以及兼容 Ollama 和 OpenAI Chat Completions 的原地翻译。
 
-当前版本为 **0.7.5**。本仓库包含可执行实现、内置 PaddleOCR 模型与运行时、自动化测试和打包工具。Windows 与 Wayland 屏幕访问仍需要交互式实机验收，具体执行记录见 [TESTING.md](TESTING.md)，缺项见 [LIMITATIONS.md](LIMITATIONS.md)。
+当前版本为 **0.7.6**。本仓库包含可执行实现、内置 PaddleOCR 模型与运行时、自动化测试和打包工具。Windows 与 Wayland 屏幕访问仍需要交互式实机验收，具体执行记录见 [TESTING.md](TESTING.md)，缺项见 [LIMITATIONS.md](LIMITATIONS.md)。
 
 ## 已实现
 

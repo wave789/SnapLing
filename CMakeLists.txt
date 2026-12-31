@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SnapLing VERSION 0.7.5 LANGUAGES CXX)
+project(SnapLing VERSION 0.7.6 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -110,8 +110,11 @@ if(WIN32)
 endif()
 install(TARGETS snapling RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         COMPONENT SnapLingRuntime)
+# 构建时的 OCR 目录可能只允许打包者进入，系统安装后要让普通用户能读取。
 install(DIRECTORY "${SNAPLING_PADDLE_RUNTIME_DIR}/"
         DESTINATION share/snapling/paddleocr-runtime
+        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                              GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
         USE_SOURCE_PERMISSIONS OPTIONAL COMPONENT SnapLingRuntime)
 install(DIRECTORY src/assets/models/PaddleOCR/ DESTINATION share/snapling/models/paddleocr
         COMPONENT SnapLingRuntime FILES_MATCHING PATTERN "*.onnx" PATTERN "inference.yml")
